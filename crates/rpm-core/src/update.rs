@@ -191,7 +191,7 @@ mod tests {
         assert_eq!(ok.notes, vec!["سطر".to_string()]);
         assert!(ok.notes_en.is_empty());
         assert_eq!(ok.notes_in(true), ok.notes.as_slice());
-        assert_eq!(file_url(FEED_URL, &ok), "https://apps.fsworx.com/rpm/rpm-0.7.0.exe");
+        assert_eq!(file_url(FEED_URL, &ok), FEED_URL.replace("latest.json", "rpm-0.7.0.exe"));
         // The file must be named after the version, and stay beside the manifest.
         assert!(parse(manifest("0.7.0", "rpm-0.6.0.exe").as_bytes()).is_err());
         assert!(parse(manifest("0.7.0", "../rpm-0.7.0.exe").as_bytes()).is_err());

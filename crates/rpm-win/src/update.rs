@@ -131,7 +131,7 @@ mod tests {
 
     #[test]
     fn refuses_plain_http() {
-        assert!(https_get("http://apps.fsworx.com/rpm/latest.json", "t", 10, &mut |_, _| true).is_err());
+        assert!(https_get("http://example.com/latest.json", "t", 10, &mut |_, _| true).is_err());
         assert!(https_get("https://user@host/x", "t", 10, &mut |_, _| true).is_err());
     }
 }

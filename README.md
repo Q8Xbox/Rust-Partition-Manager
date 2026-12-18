@@ -13,7 +13,7 @@ Plan every change, review it, then apply it in one step.
 ![Version](https://img.shields.io/badge/version-0.2.2-2E7D32)
 [![License: MIT](https://img.shields.io/badge/license-MIT-yellow)](LICENSE)
 
-**[Download the latest version](https://apps.fsworx.com/rpm/RustPartitionManager.exe)** · single signed `.exe`, about 12 MB, no installer
+**[Download the latest version](https://github.com/Q8Xbox/Rust-Partition-Manager/releases/latest/download/RustPartitionManager.exe)** · single signed `.exe`, about 12 MB, no installer · [all releases](https://github.com/Q8Xbox/Rust-Partition-Manager/releases)
 
 English · [العربية](#نبذة-بالعربية)
 
@@ -98,8 +98,9 @@ away. Light and dark themes follow the system.
 
 ## Install and update
 
-Download **[RustPartitionManager.exe](https://apps.fsworx.com/rpm/RustPartitionManager.exe)** and
-run it: it is a single self-contained file. This link always serves the newest version.
+Download **[RustPartitionManager.exe](https://github.com/Q8Xbox/Rust-Partition-Manager/releases/latest/download/RustPartitionManager.exe)** from the
+[latest release](https://github.com/Q8Xbox/Rust-Partition-Manager/releases/latest) and run it: it
+is a single self-contained file. This link always serves the newest version.
 
 The app checks for updates once a day; this can be turned off in **About**, and you can also check
 there yourself. Updates are verified before they are installed:
@@ -166,7 +167,7 @@ Every user-facing string is written in both languages where it is used, with `l!
 1. Bump `version` in `Cargo.toml` (`[workspace.package]`).
 2. Write the notes in `tools/release/notes.txt` (Arabic) and `notes-en.txt` (English).
 3. Run `powershell -ExecutionPolicy Bypass -File tools\release\publish.ps1`. It builds, Authenticode-signs and timestamps the exe, writes and signs `latest.json`, and checks the result with the app itself.
-4. Add `-Upload -Server <user@host> -Key <ssh key> -RemoteDir <folder served as /rpm/>` to publish it.
+4. Add `-Upload -Server <user@host> -Key <ssh key> -RemoteDir <server folder>` to publish it to the update server, then attach the exe to a GitHub release as `RustPartitionManager.exe`.
 
 The signing key stays non-exportable in the Windows certificate store and never enters the
 repository.
@@ -209,7 +210,7 @@ The bundled IBM Plex Sans Arabic fonts are licensed under the SIL Open Font Lice
   - لا يُثبَّت أي برنامج تشغيل نواة.
 - **التحديث:** موقّع، ويرفض البرنامج أي إصدار لا يحمل توقيع المطوّر.
 
-**التحميل:** [RustPartitionManager.exe](https://apps.fsworx.com/rpm/RustPartitionManager.exe). ملف واحد بلا تثبيت، والرابط يعطي أحدث إصدار دائمًا.
+**التحميل:** [RustPartitionManager.exe](https://github.com/Q8Xbox/Rust-Partition-Manager/releases/latest/download/RustPartitionManager.exe) من [صفحة الإصدارات](https://github.com/Q8Xbox/Rust-Partition-Manager/releases). ملف واحد بلا تثبيت، والرابط يعطي أحدث إصدار دائمًا.
 
 تطوير **أ. فهد سعد الظفيري** · إنستغرام [@fahadsaldaferi](https://www.instagram.com/fahadsaldaferi/) · الترخيص: [MIT](LICENSE)
 

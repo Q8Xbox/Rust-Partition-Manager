@@ -1,4 +1,4 @@
-//! Updating the program itself from the developer's server (https://apps.fsworx.com/rpm/).
+//! Updating the program itself from the developer's update server (`rpm_core::update::FEED_URL`).
 //!
 //! Trust comes from one place: the developer's code-signing certificate, built into the exe.
 //! The manifest must carry a valid signature by its key; the manifest then fixes the size and
@@ -381,7 +381,8 @@ mod tests {
     }
 
     #[test]
-    fn the_feed_lives_on_the_developers_server() {
-        assert_eq!(host(), "apps.fsworx.com");
+    fn the_feed_is_a_plain_https_host() {
+        let h = host();
+        assert!(feed::FEED_URL.starts_with("https://") && !h.is_empty() && !h.contains(['@', ':']));
     }
 }

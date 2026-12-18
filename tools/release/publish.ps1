@@ -1,9 +1,7 @@
-# Builds, signs and checks a release of Rust Partition Manager, ready for https://apps.fsworx.com/rpm/
+# Builds, signs and checks a release of Rust Partition Manager, ready for the update server.
 #
 #   powershell -ExecutionPolicy Bypass -File tools\release\publish.ps1
 #   powershell -ExecutionPolicy Bypass -File tools\release\publish.ps1 -Upload -Server <user@host> -Key <ssh key file> -RemoteDir <folder served as /rpm/>
-#
-# Public download link (same for every version): https://apps.fsworx.com/rpm/RustPartitionManager.exe
 #
 # Output in target\publish\<version>\: rpm-<version>.exe (Authenticode-signed and timestamped),
 # latest.json (version, date, notes, file size and SHA-256) and latest.json.sig (RSA SHA-256 over the
@@ -108,7 +106,7 @@ Write-Host "ready: $out"
 
 if (-not $Upload) { return }
 if (-not $Server -or -not $Key) { throw "-Upload needs -Server <user@host> and -Key <ssh key file>" }
-if (-not $RemoteDir) { throw "-Upload needs -RemoteDir (the server folder served as https://apps.fsworx.com/rpm/)" }
+if (-not $RemoteDir) { throw "-Upload needs -RemoteDir (the server folder that serves latest.json)" }
 # Git Bash rewrites "/home/..." into "C:/Program Files/Git/home/..." when it starts PowerShell:
 # run this from PowerShell or cmd, and refuse anything that is not a plain server path.
 if ($RemoteDir -notmatch '^/[A-Za-z0-9._/-]+$') { throw "-RemoteDir must be an absolute server path (got '$RemoteDir'); run from PowerShell, not Git Bash" }
@@ -127,5 +125,4 @@ $public = "RustPartitionManager.exe"
 $move = "cd '$RemoteDir' && o=`$(stat -c %U:%G .) && chown `$o .incoming-$version/* && chmod 644 .incoming-$version/* && mv -f .incoming-$version/$name $public && mv -f .incoming-$version/latest.json.sig .incoming-$version/latest.json . && rmdir .incoming-$version"
 & ssh -i $Key -o BatchMode=yes $Server $move
 if ($LASTEXITCODE -ne 0) { throw "could not move the release into place" }
-Write-Host "published: https://apps.fsworx.com/rpm/latest.json"
-Write-Host "download:  https://apps.fsworx.com/rpm/$public"
+Write-Host "published to $Server`:$RemoteDir ($public, latest.json and its signature)"
