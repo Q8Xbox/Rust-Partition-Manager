@@ -120,6 +120,16 @@ fn mounted(n: u32) -> char {
     }
 }
 
+/// Wait until Windows has mounted the letter diskpart gave disk `n`'s partition.
+fn mounted_on(n: u32, letter: char) -> char {
+    let until = Instant::now() + Duration::from_secs(20);
+    while !Path::new(&format!("{letter}:\\")).exists() {
+        assert!(Instant::now() < until, "{letter}: on disk {n} did not appear");
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    letter
+}
+
 /// Run diskpart commands on disk `n`: the test's way to make layouts the app itself would not.
 fn diskpart(n: u32, commands: &str) {
     let script = format!("select disk {n}\r\n{commands}\r\n");
@@ -145,6 +155,21 @@ fn raw_bytes(n: u32, offset: u64, len: usize) -> Vec<u8> {
     let mut b = vec![0u8; len];
     f.read_exact(&mut b).unwrap();
     b
+}
+
+/// Shift `len` bytes of disk `n` from `from` to `from + by`, last piece first, as the test's own
+/// raw copy (the disk must be offline, so no volume holds those bytes).
+fn shift(n: u32, from: u64, len: u64, by: u64) {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    let mut f = std::fs::OpenOptions::new().read(true).write(true).open(format!("\\\\.\\PhysicalDrive{n}")).expect("open the disk for writing");
+    let mut b = vec![0u8; MIB as usize];
+    for k in (0..len / MIB).rev() {
+        f.seek(SeekFrom::Start(from + k * MIB)).unwrap();
+        f.read_exact(&mut b).unwrap();
+        f.seek(SeekFrom::Start(from + by + k * MIB)).unwrap();
+        f.write_all(&b).unwrap();
+    }
+    f.flush().unwrap();
 }
 
 // ------------------------------------------------------------------ files
@@ -338,21 +363,43 @@ fn vhdx_end_to_end() {
     run(&[Op::Recover { disk: b.disk, offset: found.offset, size: found.size, fs: found.fs, letter: Some(lb) }]);
     check(mounted(b.disk), "recovered after a delete");
 
-    // 9. a partition that does not start on a 4 KiB boundary is moved onto one
-    diskpart(b.disk, &format!("clean\r\nconvert gpt\r\ncreate partition primary size=1024 offset=65537 align=1\r\nformat fs=ntfs quick label=ALIGN\r\nassign letter={lb}"));
-    let p = data_part(b.disk);
-    assert!(p.misaligned(), "diskpart put it at {} bytes", p.offset);
-    fill(mounted(b.disk));
-    let (disks, elsewhere) = rpm_win::disks::read();
-    let op = rpm_core::ops::align_move(&disks, &elsewhere, b.disk, p.offset).expect("a misaligned partition can be aligned");
-    run(&[op]);
-    let q = data_part(b.disk);
-    assert!(!q.misaligned() && q.size == p.size, "aligned: {q:?}");
-    check(mounted(b.disk), "aligned");
+    // 9. a partition that does not start on a 4 KiB boundary is moved onto one. Windows makes
+    // and formats only aligned partitions on a virtual disk, so the test makes one, takes the
+    // disk offline, copies the partition a sector further on and writes the table to match
+    // (on a disk with 4 KiB sectors no partition can be misaligned at all).
+    let c = Vhd::new(&dir, "c", 1536 * MIB);
+    let lc = letters[2];
+    diskpart(c.disk, &format!("clean\r\nconvert gpt\r\ncreate partition primary size=512 offset=65536\r\nformat fs=ntfs quick label=ALIGN\r\nassign letter={lc}"));
+    let saved = rpm_win::raw::save_table(c.disk).expect("the table");
+    if saved.sector >= 4096 {
+        say("4 KiB sectors: every partition is aligned, so the alignment step is skipped");
+    } else {
+        fill(mounted_on(c.disk, lc));
+        let p = data_part(c.disk);
+        assert_eq!(p.offset, 64 * MIB);
+        ps(&format!("Set-Disk -Number {} -IsOffline $true", c.disk));
+        shift(c.disk, p.offset, p.size, saved.sector);
+        ps(&format!("Set-Disk -Number {} -IsOffline $false", c.disk));
+        let mut l = rpm_core::table::Layout::parse(&rpm_core::update::base64_decode(&saved.layout).unwrap()).expect("a table");
+        let e = l.entries.iter_mut().find(|e| e.offset == p.offset).expect("the partition diskpart made");
+        e.offset += saved.sector;
+        let off = e.offset;
+        let size = disk(c.disk).size;
+        run(&[Op::RestoreTable { disk: c.disk, size, layout: rpm_win::storage::base64(&l.bytes()), letters: vec![(off, lc)] }]);
+        check(mounted(c.disk), "shifted by a sector");
+        let p = data_part(c.disk);
+        assert!(p.offset == off && p.misaligned(), "the partition starts at {} bytes", p.offset);
+        let (disks, elsewhere) = rpm_win::disks::read();
+        let op = rpm_core::ops::align_move(&disks, &elsewhere, c.disk, p.offset).expect("a misaligned partition can be aligned");
+        run(&[op]);
+        let q = data_part(c.disk);
+        assert!(!q.misaligned() && q.size == p.size, "aligned: {q:?}");
+        check(mounted(c.disk), "moved from a misaligned start onto a 1 MiB boundary");
+    }
+    drop(c);
 
     // 10. logical partitions: the chain Windows wrote is read back unchanged, and a logical
     // partition moves inside its extended partition while the one after it stays put
-    let lc = letters[2];
     diskpart(
         b.disk,
         &format!(
