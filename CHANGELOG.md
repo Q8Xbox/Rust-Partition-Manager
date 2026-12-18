@@ -6,6 +6,8 @@ All notable changes to Rust Partition Manager. The format follows
 
 ## [Unreleased]
 
+## [0.2.5] - 2026-12-18
+
 ### Added
 - **Scheduled backups:** a disk or a partition saved to a VHDX image every day or every week,
   keeping the last 2 to 10 images. They run as a Windows scheduled task, and their settings are
@@ -85,7 +87,8 @@ The first public release.
 - English and a full right-to-left Arabic interface; light and dark themes follow the system.
 - Signed self-update from **About → Check for updates**.
 
-[Unreleased]: https://github.com/Q8Xbox/Rust-Partition-Manager/compare/v0.2.4...HEAD
+[Unreleased]: https://github.com/Q8Xbox/Rust-Partition-Manager/compare/v0.2.5...HEAD
+[0.2.5]: https://github.com/Q8Xbox/Rust-Partition-Manager/compare/v0.2.4...v0.2.5
 [0.2.4]: https://github.com/Q8Xbox/Rust-Partition-Manager/compare/v0.2.3...v0.2.4
 [0.2.3]: https://github.com/Q8Xbox/Rust-Partition-Manager/compare/v0.2.2...v0.2.3
 [0.2.2]: https://github.com/Q8Xbox/Rust-Partition-Manager/releases/tag/v0.2.2

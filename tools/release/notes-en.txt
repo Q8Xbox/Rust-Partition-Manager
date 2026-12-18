@@ -1,6 +1,7 @@
-Restore table gives the partitions back the drive letters they had, when those letters are free.
-Crash reports are kept on your PC only; the next start offers the report with "Copy the report", to paste into a GitHub issue. Nothing is sent automatically.
-Keyboard: every control is a Tab stop, works with Enter or Space, and shows a focus ring.
-Narrator reads every control's name and selection, and announces the status of an apply as it changes.
-High contrast: the app takes its colours from the Windows contrast theme.
-A compact layout, so the window fits at 150% and 200% display scaling.
+Scheduled backups: a disk or a partition saved to a VHDX image every day or every week, keeping the last few images.
+A USB drive to install Windows from a Windows ISO, bootable on UEFI and older BIOS PCs.
+Erase a whole disk with zeros, or with the SSD's own secure erase. The disk Windows runs from is refused.
+Health alerts at start: a disk reporting a problem, running hot, nearly worn out, or with new errors.
+SSD alignment check: a misaligned partition is marked, and one click moves it onto a proper boundary.
+Every move, copy and clone is read back and compared with the original before it counts as done.
+Logical partitions inside an MBR extended partition can now be moved, copied and recovered.
