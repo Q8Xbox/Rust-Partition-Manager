@@ -6,6 +6,29 @@ All notable changes to Rust Partition Manager. The format follows
 
 ## [Unreleased]
 
+### Added
+- **Clone onto a smaller or larger disk:** the largest partition (Windows' own, when there) is
+  shrunk or grown to fit, and the partitions after it move with it. Shrinking goes through
+  Windows on the source first and gives the source its size back after. A copy of the Windows
+  disk keeps its identity and turns its recovery environment back on at its first start.
+- **BitLocker data volumes move, resize and copy** instead of being refused: protection is
+  suspended for the change and turned back on after it. A move sets the disk offline while the
+  bytes move; copies and images stay encrypted.
+- **Incremental backups:** a scheduled backup can save only what changed since the image before
+  it (a differencing VHDX), six times after each full image. Old images are deleted a whole row
+  at a time.
+- **Network folders for backups** (`\\server\share`), with an optional user name and a password
+  kept encrypted for this PC in a file only SYSTEM and administrators can read.
+- **A notification when a scheduled backup fails**, for whoever is signed in, and at the next
+  sign-in for a failure not yet seen.
+- **Open files** in a backup image to copy single files out, without restoring it and without
+  writing to it.
+
+### Changed
+- An encrypted volume on the disk Windows runs from can be resized but not moved.
+- The real-disk test covers clones onto smaller and larger disks, BitLocker, images of changes,
+  files taken from an image and a network share; the screen check covers 116 screens.
+
 ## [0.2.5] - 2026-12-18
 
 ### Added

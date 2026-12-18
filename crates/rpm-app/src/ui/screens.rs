@@ -51,7 +51,7 @@ const LOOKS: &[Look] = &[
 /// The screens drawn in every look; the scaled looks draw the first few only.
 /// "keys": Tab pressed until the focus is past the first screenful (the page must follow it);
 /// "dialog-keys": Tab pressed many times in the review (the focus must stay in the dialog).
-const ALL: &[&str] = &["disks", "alerts", "actions", "review", "resize", "align", "erase", "tools", "history", "about", "crash", "keys", "dialog-keys"];
+const ALL: &[&str] = &["disks", "alerts", "actions", "review", "resize", "align", "erase", "tools", "backup", "history", "about", "crash", "keys", "dialog-keys"];
 const SCALED: &[&str] = &["disks", "alerts", "actions", "review", "resize", "about", "crash", "keys"];
 
 /// Press and release a key in the window.
@@ -198,6 +198,7 @@ fn stage(ui: &AppWindow, screen: &str, english: bool) {
         m.backups.clear();
         m.backup_runs.clear();
         m.backup_note.clear();
+        m.open_image = None;
         m.usb_iso = None;
         m.usb_disk = None;
         m.usb_armed = false;
@@ -210,6 +211,7 @@ fn stage(ui: &AppWindow, screen: &str, english: bool) {
     ui.set_dlg_mode(0);
     ui.set_show_review(false);
     ui.set_show_crash(false);
+    ui.set_show_backup(false);
     match screen {
         // the data drive, with its actions open (the page scrolls to it below)
         "actions" => with(|m| m.selected = data_key.clone()),
@@ -255,12 +257,36 @@ fn stage(ui: &AppWindow, screen: &str, english: bool) {
                 every: crate::backup::Every::Week { day: 0 },
                 hour: 12,
                 keep: 3,
+                incremental: true,
+                user: String::new(),
             };
             m.backup_runs.insert(
                 job.id.clone(),
-                crate::backup::Run { at: update::now() - 86400 - 600, running: false, ok: true, message: String::new(), file: r"E:\Backups\Disk 1 D 2026-12-13 1200.vhdx".into() },
+                crate::backup::Run { at: update::now() - 86400 - 600, running: false, ok: true, message: String::new(), file: r"E:\Backups\Disk 1 D 2026-12-13 1200 changes.vhdx".into() },
             );
             m.backups.push(job);
+            let nas = crate::backup::Job {
+                id: "job-2".into(),
+                part: None,
+                what: lf!("القرص 0 كله · {}", "All of disk 0 · {}", "Sample NVMe SSD"),
+                folder: r"\\nas\backups\pc".into(),
+                name: "All of disk 0 Sample NVMe SSD".into(),
+                every: crate::backup::Every::Day,
+                hour: 2,
+                keep: 5,
+                incremental: false,
+                user: r"nas\backup".into(),
+                ..m.backups[0].clone()
+            };
+            m.backup_runs.insert(
+                nas.id.clone(),
+                crate::backup::Run { at: update::now() - 3 * 3600 - 600, running: false, ok: false, message: "The network path was not found.".into(), file: String::new() },
+            );
+            m.backups.push(nas);
+            m.open_image = Some(super::OpenImage {
+                name: "Disk 1 D 2026-12-13 1200 changes.vhdx".into(),
+                state: Some(crate::mount::State { letters: "G".into(), error: String::new() }),
+            });
             m.usb_iso = Some(r"D:\ISO\Win11_25H2_English_x64.iso".into());
             m.usb_disk = Some(2);
         }),
@@ -282,6 +308,18 @@ fn stage(ui: &AppWindow, screen: &str, english: bool) {
         "resize" => open_dialog(ui, "resize", &data_key),
         "align" => open_dialog(ui, "align", &part_key(2, 63 * 512)),
         "erase" => open_erase(ui, 1),
+        "backup" => {
+            open_backup(ui);
+            // a network folder, with a name to connect as (not looked for: no network here)
+            ui.set_bk_source(0);
+            ui.set_bk_folder(r"\\nas\backups\pc".into());
+            ui.set_bk_share(true);
+            ui.set_bk_user(r"nas\backup".into());
+            ui.set_bk_password("sample".into());
+            ui.set_bk_incremental(true);
+            ui.set_bk_error(SharedString::new());
+            ui.set_bk_ok(true);
+        }
         "crash" => {
             ui.set_crash_report(
                 "Rust Partition Manager 1.0.0\nWindows 25H2, build 26300.1000\nPart: window\nTime: 2026-12-18 14:00:00.000 (after 42 s)\nThread: main\nPanic: sample\nAt: crates\\rpm-app\\src\\ui.rs:1:1\n".into(),

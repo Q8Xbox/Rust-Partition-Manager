@@ -496,6 +496,7 @@ component TextBox inherits Rectangle {
     in-out property <string> value <=> input.text;
     in property <bool> ltr-text;
     in property <bool> modal;
+    in property <bool> secret;
     callback edited(string);
     height: 34px;
     border-radius: 4px;
@@ -524,6 +525,7 @@ component TextBox inherits Rectangle {
         horizontal-alignment: root.ltr-text ? TextHorizontalAlignment.left : Theme.start;
         vertical-alignment: center;
         single-line: true;
+        input-type: root.secret ? InputType.password : InputType.text;
         enabled: root.modal || !Modal.open;
         accessible-label: root.placeholder;
         edited => { root.edited(self.text); }
@@ -1011,6 +1013,8 @@ component OpDialog inherits Rectangle {
     in-out property <string> size-input;
     in property <string> size-text;
     in property <string> hint;
+    // a switch under the choice, when there is something to switch (a clone onto a larger disk)
+    in property <string> toggle-label;
     in property <[string]> fs-list;
     in-out property <int> fs;
     in-out property <string> label;
@@ -1105,7 +1109,24 @@ component OpDialog inherits Rectangle {
                         current-index <=> root.choice;
                         selected => { root.changed(); }
                     }
-                    if root.mode == 16 && root.hint != "": Text { text: root.hint; color: Theme.muted; font-size: Theme.fs-caption; horizontal-alignment: Theme.start; wrap: word-wrap; }
+                    if (root.mode == 16 || root.mode == 13) && root.hint != "": Text { text: root.hint; color: Theme.muted; font-size: Theme.fs-caption; horizontal-alignment: Theme.start; wrap: word-wrap; }
+                }
+
+                if root.mode == 13 && root.toggle-label != "": HorizontalLayout {
+                    spacing: 12px;
+                    VerticalLayout {
+                        alignment: center;
+                        Toggle { modal: true; on: root.full; label: root.toggle-label; toggled => { root.full = !root.full; root.changed(); } }
+                    }
+                    Text { layout-order: L.en ? -1 : 0;
+                        horizontal-stretch: 1;
+                        text: root.toggle-label;
+                        color: Theme.ink;
+                        font-weight: 500;
+                        horizontal-alignment: Theme.start;
+                        vertical-alignment: center;
+                        wrap: word-wrap;
+                    }
                 }
 
                 // erasing a disk: nothing is added to the plan until this is switched on
@@ -1310,6 +1331,10 @@ component BackupDialog inherits Rectangle {
     in-out property <int> hour;
     in property <[string]> keeps;
     in-out property <int> keep;
+    in-out property <bool> incremental;
+    in property <bool> share;
+    in-out property <string> user;
+    in-out property <string> password;
     in property <string> error;
     in property <bool> ok;
     in property <bool> saving;
@@ -1362,11 +1387,27 @@ component BackupDialog inherits Rectangle {
                 }
                 VerticalLayout {
                     spacing: 6px;
-                    Text { text: L.en ? "Folder for the images (on another drive)" : "مجلد الصور (على قرص آخر)"; color: Theme.ink; font-weight: 500; horizontal-alignment: Theme.start; }
+                    Text { text: L.en ? "Folder for the images (on another drive, or a network folder)" : "مجلد الصور (على قرص آخر، أو مجلد شبكة)"; color: Theme.ink; font-weight: 500; horizontal-alignment: Theme.start; }
                     HorizontalLayout {
                         spacing: 8px;
-                        TextBox { modal: true; horizontal-stretch: 1; ltr-text: true; value <=> root.folder; placeholder: "E:\\Backups"; edited => { root.changed(); } }
+                        TextBox { modal: true; horizontal-stretch: 1; ltr-text: true; value <=> root.folder; placeholder: "E:\\Backups  ·  \\\\server\\share"; edited => { root.changed(); } }
                         Btn { modal: true; layout-order: L.en ? 0 : -1; kind: 1; text: L.en ? "Browse" : "استعراض"; icon: "\u{E838}"; clicked => { root.browse(); } }
+                    }
+                }
+                if root.share: HorizontalLayout {
+                    spacing: 12px;
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 6px;
+                        Text { text: L.en ? "User name for the network folder (optional)" : "اسم المستخدم لمجلد الشبكة (اختياري)"; color: Theme.ink; font-weight: 500; horizontal-alignment: Theme.start; wrap: word-wrap; }
+                        TextBox { modal: true; ltr-text: true; value <=> root.user; placeholder: "NAS\\user"; edited => { root.changed(); } }
+                    }
+                    VerticalLayout {
+                        layout-order: L.en ? 0 : -1;
+                        horizontal-stretch: 1;
+                        spacing: 6px;
+                        Text { text: L.en ? "Password" : "كلمة المرور"; color: Theme.ink; font-weight: 500; horizontal-alignment: Theme.start; }
+                        TextBox { modal: true; ltr-text: true; secret: true; value <=> root.password; placeholder: L.en ? "Kept encrypted on this PC" : "تُحفظ مشفّرة على هذا الجهاز"; }
                     }
                 }
                 HorizontalLayout {
@@ -1390,6 +1431,31 @@ component BackupDialog inherits Rectangle {
                         spacing: 6px;
                         Text { text: L.en ? "Keep" : "الاحتفاظ بـ"; color: Theme.ink; font-weight: 500; horizontal-alignment: Theme.start; }
                         ComboBox { model: root.keeps; current-index <=> root.keep; selected => { root.changed(); } }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 12px;
+                    VerticalLayout {
+                        alignment: center;
+                        Toggle {
+                            modal: true;
+                            on: root.incremental;
+                            label: L.en ? "Save only the changes" : "احفظ التغييرات فقط";
+                            toggled => { root.incremental = !root.incremental; root.changed(); }
+                        }
+                    }
+                    VerticalLayout { layout-order: L.en ? -1 : 0;
+                        horizontal-stretch: 1;
+                        spacing: 2px;
+                        Text { text: L.en ? "Save only the changes" : "احفظ التغييرات فقط"; color: Theme.ink; font-weight: 500; horizontal-alignment: Theme.start; wrap: word-wrap; }
+                        Text {
+                            text: L.en ? "After a full image, the next six runs save only what changed: smaller and quicker. Then a full image starts again."
+                                       : "بعد صورة كاملة، تحفظ التشغيلات الست التالية ما تغيّر فقط: أصغر وأسرع. ثم تبدأ صورة كاملة من جديد.";
+                            color: Theme.muted;
+                            font-size: Theme.fs-caption;
+                            horizontal-alignment: Theme.start;
+                            wrap: word-wrap;
+                        }
                     }
                 }
                 if root.error != "": Text { text: root.error; color: Theme.danger; horizontal-alignment: Theme.start; wrap: word-wrap; accessible-live-region: AccessibleLiveness.polite; }
@@ -1773,6 +1839,7 @@ export component AppWindow inherits Window {
     in-out property <string> dlg-size-input;
     in property <string> dlg-size-text;
     in property <string> dlg-hint;
+    in property <string> dlg-toggle-label;
     in property <[string]> dlg-fs-list;
     in-out property <int> dlg-fs;
     in-out property <string> dlg-label;
@@ -1837,6 +1904,9 @@ export component AppWindow inherits Window {
     in property <string> backup-note;
     in-out property <bool> show-backup;
     in property <bool> backup-saving;
+    // an image open for its files: 0 none, 1 opening, 2 open
+    in property <int> open-image-state;
+    in property <string> open-image-text;
     in property <[string]> bk-sources;
     in-out property <int> bk-source;
     in-out property <string> bk-folder;
@@ -1846,6 +1916,10 @@ export component AppWindow inherits Window {
     in-out property <int> bk-hour;
     in property <[string]> bk-keeps;
     in-out property <int> bk-keep;
+    in-out property <bool> bk-incremental;
+    in property <bool> bk-share;
+    in-out property <string> bk-user;
+    in-out property <string> bk-password;
     in property <string> bk-error;
     in property <bool> bk-ok;
     // a USB drive that installs Windows; state: 0 idle, 1 working, 2 done, 4 failed
@@ -1864,6 +1938,9 @@ export component AppWindow inherits Window {
     callback backup-add();
     callback backup-remove(string);
     callback backup-run(string);
+    callback backup-open(string);
+    callback open-image-show();
+    callback open-image-close();
     callback backup-changed();
     callback backup-browse();
     callback backup-save();
@@ -2151,6 +2228,27 @@ export component AppWindow inherits Window {
                                     }
                                     VerticalLayout { layout-order: L.en ? -2 : 0; alignment: center; GlyphTile { glyph: "\u{E777}"; } }
                                 }
+                                if root.open-image-state != 0: Rectangle {
+                                    border-radius: 6px;
+                                    background: Theme.subtle;
+                                    accessible-role: groupbox;
+                                    accessible-label: root.open-image-text;
+                                    HorizontalLayout {
+                                        padding: 12px;
+                                        spacing: 8px;
+                                        VerticalLayout { alignment: center; Btn { kind: 1; text: L.en ? "Close" : "إغلاق"; icon: "\u{E711}"; enabled: root.open-image-state == 2; clicked => { root.open-image-close(); } } }
+                                        VerticalLayout { layout-order: L.en ? -1 : 0; alignment: center; Btn { kind: 0; text: L.en ? "Show in File Explorer" : "اعرض في مستكشف الملفات"; icon: "\u{EC50}"; enabled: root.open-image-state == 2; clicked => { root.open-image-show(); } } }
+                                        Text { layout-order: L.en ? -2 : 0;
+                                            horizontal-stretch: 1;
+                                            vertical-alignment: center;
+                                            text: root.open-image-text;
+                                            color: Theme.ink;
+                                            horizontal-alignment: Theme.start;
+                                            wrap: word-wrap;
+                                            accessible-live-region: AccessibleLiveness.polite;
+                                        }
+                                    }
+                                }
                                 for b in root.backups: VerticalLayout {
                                     spacing: 10px;
                                     Rectangle { height: 1px; background: Theme.card-stroke; }
@@ -2162,7 +2260,8 @@ export component AppWindow inherits Window {
                                         spacing: 8px;
                                         VerticalLayout { alignment: center; Btn { kind: 2; text: L.en ? "Remove" : "إزالة"; icon: "\u{E74D}"; enabled: !root.backup-saving; clicked => { root.backup-remove(b.id); } } }
                                         VerticalLayout { layout-order: L.en ? -1 : 0; alignment: center; Btn { kind: 1; text: b.running ? (L.en ? "Running…" : "يعمل الآن…") : (L.en ? "Run now" : "شغّله الآن"); icon: "\u{E768}"; enabled: !b.running; clicked => { root.backup-run(b.id); } } }
-                                        VerticalLayout { layout-order: L.en ? -2 : 0;
+                                        VerticalLayout { layout-order: L.en ? -2 : 0; alignment: center; Btn { kind: 1; text: L.en ? "Open files" : "افتح الملفات"; icon: "\u{E8E5}"; enabled: root.open-image-state == 0; clicked => { root.backup-open(b.id); } } }
+                                        VerticalLayout { layout-order: L.en ? -3 : 0;
                                             horizontal-stretch: 1;
                                             alignment: center;
                                             spacing: 2px;
@@ -2776,6 +2875,10 @@ export component AppWindow inherits Window {
         hour <=> root.bk-hour;
         keeps: root.bk-keeps;
         keep <=> root.bk-keep;
+        incremental <=> root.bk-incremental;
+        share: root.bk-share;
+        user <=> root.bk-user;
+        password <=> root.bk-password;
         error: root.bk-error;
         ok: root.bk-ok;
         saving: root.backup-saving;
@@ -2825,6 +2928,7 @@ export component AppWindow inherits Window {
         size-input <=> root.dlg-size-input;
         size-text: root.dlg-size-text;
         hint: root.dlg-hint;
+        toggle-label: root.dlg-toggle-label;
         fs-list: root.dlg-fs-list;
         fs <=> root.dlg-fs;
         label <=> root.dlg-label;

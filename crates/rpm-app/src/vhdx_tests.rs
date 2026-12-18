@@ -3,7 +3,9 @@
 //! (create, move, a move cut part-way and finished, a table restored after a delete, copy,
 //! clone, disk and partition images saved and restored, GPT/MBR conversion, a lost partition,
 //! a misaligned partition aligned, a logical partition moved inside its extended partition,
-//! a whole disk erased).
+//! a whole disk erased, a disk cloned onto smaller and larger disks, a BitLocker volume moved,
+//! grown and copied, images of changes, an image opened for its files, images on a network
+//! share, the notification task).
 //! Needs administrator rights, so it is left out of a plain `cargo test`;
 //! tools/test-vhdx.ps1 builds it and runs it elevated (one permission prompt).
 
@@ -172,6 +174,44 @@ fn shift(n: u32, from: u64, len: u64, by: u64) {
     f.flush().unwrap();
 }
 
+/// Disk `n`'s partition whose volume has this label.
+fn labeled(n: u32, label: &str) -> Partition {
+    disk(n).partitions.into_iter().find(|q| q.volume.as_ref().is_some_and(|v| v.label == label)).unwrap_or_else(|| panic!("no {label} volume on disk {n}: {:?}", disk(n).partitions))
+}
+
+/// The letter of disk `n`'s volume with this label, given one if Windows gave it none.
+fn lettered(n: u32, label: &str) -> char {
+    let until = Instant::now() + Duration::from_secs(20);
+    let p = loop {
+        let p = labeled(n, label);
+        if p.letter().is_some() || Instant::now() > until {
+            break p;
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    };
+    let l = match p.letter() {
+        Some(l) => l,
+        None => {
+            let l = free_letters()[0];
+            run(&[Op::SetLetter { at: target(&p, n), letter: Some(l) }]);
+            l
+        }
+    };
+    mounted_on(n, l)
+}
+
+/// The planner accepts the plan, as the window would ask before applying it.
+fn planned(plan: &[Op]) {
+    let (disks, elsewhere) = rpm_win::disks::read();
+    rpm_core::ops::simulate(&disks, &elsewhere, plan).unwrap_or_else(|(i, e)| panic!("the planner refuses {:?}: {e:?}", plan[i]));
+}
+
+/// A file's length, time and checksum: to see it was not written.
+fn stamp(path: &Path) -> (u64, std::time::SystemTime, [u8; 32]) {
+    let m = std::fs::metadata(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    (m.len(), m.modified().unwrap(), rpm_win::update::sha256(&std::fs::read(path).unwrap()))
+}
+
 // ------------------------------------------------------------------ files
 
 /// The bytes every test file holds, made again to check them.
@@ -313,7 +353,7 @@ fn vhdx_end_to_end() {
     check(mounted(a.disk), "the original after the copy");
 
     // 6. a whole-disk clone over it
-    run(&[Op::CloneDisk { src: a.disk, dst: b.disk }]);
+    run(&[Op::CloneDisk { src: a.disk, dst: b.disk, fit: None }]);
     let q = data_part(b.disk);
     if q.letter().is_none() {
         run(&[Op::SetLetter { at: target(&q, b.disk), letter: Some(lb) }]);
@@ -326,13 +366,13 @@ fn vhdx_end_to_end() {
     for f in [&image, &part_image] {
         let _ = std::fs::remove_file(f);
     }
-    run(&[Op::SaveImage { disk: a.disk, part: None, path: image.display().to_string() }]);
+    run(&[Op::SaveImage { disk: a.disk, part: None, path: image.display().to_string(), parent: None }]);
     let size = rpm_win::system::image_size(&image).expect("the image's size");
     assert_eq!(size, disk(a.disk).size);
     run(&[Op::RestoreImage { path: image.display().to_string(), disk: b.disk, size }]);
     check(mounted(b.disk), "a disk image restored onto the second disk");
     let p = data_part(a.disk);
-    run(&[Op::SaveImage { disk: a.disk, part: Some(target(&p, a.disk)), path: part_image.display().to_string() }]);
+    run(&[Op::SaveImage { disk: a.disk, part: Some(target(&p, a.disk)), path: part_image.display().to_string(), parent: None }]);
     let size = rpm_win::system::image_size(&part_image).expect("the partition image's size");
     run(&[Op::RestoreImage { path: part_image.display().to_string(), disk: b.disk, size }]);
     check(mounted(b.disk), "a partition image restored onto the second disk");
@@ -444,6 +484,240 @@ fn vhdx_end_to_end() {
     } else {
         assert!(o.notes.iter().any(|n| n.contains("firmware")), "the erase says how it was done: {:?}", o.notes);
     }
+
+    // 12. a disk cloned onto a smaller disk and onto larger ones: its largest partition is
+    // resized to fit, the partition after it moves with it, and the source ends as it was
+    lettered(a.disk, "RPMTEST");
+    let before = labeled(a.disk, "RPMTEST");
+    let after_at = before.end();
+    let l_after = free_letters()[0];
+    run(&[Op::Create { disk: a.disk, offset: after_at, size: 256 * MIB, fs: Fs::Ntfs, label: "AFTER".into(), letter: Some(l_after) }]);
+    std::fs::write(format!("{}:\\after.txt", mounted_on(a.disk, l_after)), "after").unwrap();
+    let after_ok = |n: u32, what: &str| {
+        let l = lettered(n, "AFTER");
+        assert_eq!(std::fs::read_to_string(format!("{l}:\\after.txt")).unwrap(), "after", "{what}");
+    };
+    // (the planner keeps at least 1 GiB free on a partition it shrinks: 2 GiB is the smallest disk that takes it)
+    let d = Vhd::new(&dir, "d", 2 * GIB);
+    let fit = rpm_core::ops::clone_fit(&disk(a.disk), &disk(d.disk), false).expect("a smaller disk needs the partition made smaller");
+    assert!(fit.offset == before.offset && fit.size < before.size, "{fit:?}");
+    let plan = [Op::CloneDisk { src: a.disk, dst: d.disk, fit: Some(fit) }];
+    planned(&plan);
+    let o = run(&plan);
+    say(&format!("cloned onto a smaller disk: {} MiB instead of {} ({:?})", fit.size / MIB, before.size / MIB, o.notes));
+    let q = labeled(d.disk, "RPMTEST");
+    assert_eq!((q.offset, q.size), (fit.offset, fit.size));
+    assert_eq!(labeled(d.disk, "AFTER").offset, after_at - (before.size - fit.size), "the partition after it moved with it");
+    check(lettered(d.disk, "RPMTEST"), "cloned onto a smaller disk");
+    after_ok(d.disk, "the partition after it, on the smaller disk");
+    assert_eq!(labeled(a.disk, "RPMTEST").size, before.size, "the source grew back to its size");
+    check(lettered(a.disk, "RPMTEST"), "the source after a clone onto a smaller disk");
+    drop(d);
+    let e = Vhd::new(&dir, "e", 6 * GIB);
+    let fit = rpm_core::ops::clone_fit(&disk(a.disk), &disk(e.disk), true).expect("a larger disk can have the partition made larger");
+    assert!(fit.size > before.size);
+    let plan = [Op::CloneDisk { src: a.disk, dst: e.disk, fit: Some(fit) }];
+    planned(&plan);
+    run(&plan);
+    let q = labeled(e.disk, "RPMTEST");
+    assert_eq!((q.offset, q.size), (fit.offset, fit.size));
+    assert_eq!(labeled(e.disk, "AFTER").offset, after_at + (fit.size - before.size));
+    check(lettered(e.disk, "RPMTEST"), "cloned onto a larger disk, the partition grown");
+    after_ok(e.disk, "the partition after it, on the larger disk");
+    // as the disk Windows runs from is cloned: the copy keeps the source's identity
+    unsafe { std::env::set_var("RPM_TEST_KEEP_IDENTITY", "1") };
+    let o = run(&[Op::CloneDisk { src: a.disk, dst: e.disk, fit: Some(fit) }]);
+    unsafe { std::env::remove_var("RPM_TEST_KEEP_IDENTITY") };
+    let table = |n: u32| {
+        let t = rpm_win::raw::save_table(n).expect("the table");
+        rpm_core::table::Layout::parse(&rpm_core::update::base64_decode(&t.layout).unwrap()).expect("a table")
+    };
+    let (ta, te) = (table(a.disk), table(e.disk));
+    assert_eq!(ta.disk_id, te.disk_id, "the larger copy has its source's disk id");
+    let grown = te.entries.iter().find(|x| x.offset == fit.offset).expect("the grown partition");
+    assert_eq!(grown.length, fit.size);
+    assert_eq!(grown.gpt_id, ta.entries.iter().find(|x| x.offset == fit.offset).unwrap().gpt_id, "and the partition's id");
+    say(&format!("cloned onto a larger disk keeping the identity ({:?})", o.notes));
+    drop(e);
+    check(lettered(a.disk, "RPMTEST"), "the source after the clones");
+
+    // 13. BitLocker: a data volume encrypted with a password moves and grows with its
+    // protection suspended meanwhile and back on after; a copy stays encrypted and opens with
+    // the same password
+    let f = Vhd::new(&dir, "f", 2 * GIB);
+    let lf = free_letters()[0];
+    diskpart(f.disk, &format!("clean\r\nconvert gpt\r\ncreate partition primary size=1024\r\nformat fs=ntfs quick label=LOCKED\r\nassign letter={lf}"));
+    fill(mounted_on(f.disk, lf));
+    let password = format!("Rpm-test-{}-Pw!", std::process::id());
+    let enabled = rpm_win::storage::run(&format!(
+        "$s = ConvertTo-SecureString '{password}' -AsPlainText -Force\n\
+         Enable-BitLocker -MountPoint '{lf}:' -PasswordProtector -Password $s -UsedSpaceOnly -ErrorAction Stop | Out-Null\n\
+         for ($i = 0; $i -lt 600; $i++) {{ $v = Get-BitLockerVolume -MountPoint '{lf}:'; if ($v.VolumeStatus -eq 'FullyEncrypted') {{ break }}; Start-Sleep -Milliseconds 500 }}\n\
+         if ($v.VolumeStatus -ne 'FullyEncrypted') {{ throw \"still $($v.VolumeStatus)\" }}\n\
+         \"RESULT=ok\""
+    ));
+    match enabled {
+        Err(e) => say(&format!("BitLocker could not be turned on here ({e}): the BitLocker steps are skipped")),
+        Ok(_) => {
+            let protected = |l: char| ps(&format!("\"RESULT=$((Get-BitLockerVolume -MountPoint '{l}:').ProtectionStatus)\"")).contains("RESULT=On");
+            assert!(protected(lf), "protection is on");
+            let p = labeled(f.disk, "LOCKED");
+            assert!(p.volume.as_ref().is_some_and(|v| v.encrypted), "the app sees it encrypted: {p:?}");
+            let plan = [Op::Move { at: target(&p, f.disk), new_offset: p.offset + 256 * MIB }];
+            planned(&plan);
+            let o = run(&plan);
+            // ("bitlocker-suspended" would say protection could not be turned back on)
+            assert!(!o.notes.iter().any(|n| n.contains("bitlocker-suspended")), "protection stayed suspended: {:?}", o.notes);
+            assert!(log_text(&o).contains("offline while the encrypted volume moves"), "the disk was set aside for the move");
+            let l = lettered(f.disk, "LOCKED");
+            check(l, "a BitLocker volume moved");
+            assert!(protected(l), "protection is back on after the move");
+            let p = labeled(f.disk, "LOCKED");
+            let plan = [Op::Resize { at: target(&p, f.disk), new_size: p.size + 256 * MIB }];
+            planned(&plan);
+            run(&plan);
+            assert_eq!(labeled(f.disk, "LOCKED").size, p.size + 256 * MIB);
+            let l = lettered(f.disk, "LOCKED");
+            check(l, "a BitLocker volume grown");
+            assert!(protected(l), "protection is back on after the resize");
+            // a copy is the encrypted bytes, and opens with the volume's own password
+            run(&[Op::Initialize { disk: b.disk }]);
+            let lcopy = free_letters()[0];
+            let p = labeled(f.disk, "LOCKED");
+            let plan = [Op::Copy { at: target(&p, f.disk), disk: b.disk, offset: first_free(b.disk), letter: Some(lcopy) }];
+            planned(&plan);
+            run(&plan);
+            // locked, it shows no files: wait for its letter in the disk's list
+            let until = Instant::now() + Duration::from_secs(20);
+            while !disk(b.disk).partitions.iter().any(|q| q.letter() == Some(lcopy)) {
+                assert!(Instant::now() < until, "the copy did not get {lcopy}:");
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            assert!(std::fs::read_dir(format!("{lcopy}:\\")).is_err(), "the copy is locked until its password is given");
+            ps(&format!("$s = ConvertTo-SecureString '{password}' -AsPlainText -Force\nUnlock-BitLocker -MountPoint '{lcopy}:' -Password $s | Out-Null"));
+            check(lcopy, "a copy of a BitLocker volume, opened with its password");
+        }
+    }
+    drop(f);
+
+    // 14. images of changes: a full partition image, then one of only what changed, put back
+    // on another disk with everything in both; a whole-disk image (the same identity as its
+    // connected disk) opened for its files by the helper, and left as it was
+    let inc = dir.join("inc");
+    let _ = std::fs::remove_dir_all(&inc);
+    std::fs::create_dir_all(&inc).unwrap();
+    let la = lettered(a.disk, "RPMTEST");
+    let p = labeled(a.disk, "RPMTEST");
+    let full = inc.join("p 2026-12-01 0300.vhdx").display().to_string();
+    let changes = inc.join("p 2026-12-02 0300 changes.vhdx").display().to_string();
+    run(&[Op::SaveImage { disk: a.disk, part: Some(target(&p, a.disk)), path: full.clone(), parent: None }]);
+    std::fs::write(format!("{la}:\\rpm-test\\changed.bin"), content(999, 9 * MIB)).unwrap();
+    let plan = [Op::SaveImage { disk: a.disk, part: Some(target(&p, a.disk)), path: changes.clone(), parent: Some(full.clone()) }];
+    planned(&plan);
+    run(&plan);
+    let (full_len, changes_len) = (std::fs::metadata(&full).unwrap().len(), std::fs::metadata(&changes).unwrap().len());
+    say(&format!("image files: full {} MB, changes {} MB", full_len / MIB, changes_len / MIB));
+    assert!(changes_len * 2 < full_len, "an image of changes holds only the changes");
+    let size = rpm_win::system::image_size(Path::new(&changes)).unwrap();
+    run(&[Op::RestoreImage { path: changes.clone(), disk: b.disk, size }]);
+    let l = lettered(b.disk, "RPMTEST");
+    check(l, "an image of changes restored");
+    assert_eq!(std::fs::read(format!("{l}:\\rpm-test\\changed.bin")).unwrap(), content(999, 9 * MIB), "with what changed");
+    let whole = inc.join("whole.vhdx");
+    run(&[Op::SaveImage { disk: a.disk, part: None, path: whole.display().to_string(), parent: None }]);
+    let was = stamp(&whole);
+    let state = inc.join("open-state.json");
+    let exe = std::env::var_os("RPM_EXE").map(PathBuf::from).unwrap_or_else(|| {
+        let me = std::env::current_exe().unwrap();
+        me.ancestors().map(|a| a.join("rpm.exe")).find(|p| p.is_file()).expect("rpm.exe: cargo build -p rpm-app")
+    });
+    let mut helper = std::process::Command::new(&exe)
+        .args(["--mount", &whole.display().to_string(), &state.display().to_string(), &std::process::id().to_string()])
+        .spawn()
+        .expect("the image helper");
+    let until = Instant::now() + Duration::from_secs(90);
+    let st = loop {
+        if let Some(st) = crate::mount::read(&state) {
+            break st;
+        }
+        assert!(helper.try_wait().unwrap().is_none(), "the helper ended without saying anything");
+        assert!(Instant::now() < until, "the image did not open");
+        std::thread::sleep(Duration::from_millis(300));
+    };
+    assert!(st.error.is_empty(), "the image did not open: {}", st.error);
+    say(&format!("the whole-disk image is open at {:?}", st.letters));
+    let l = st.letters.chars().find(|l| Path::new(&format!("{l}:\\rpm-test")).is_dir()).unwrap_or_else(|| panic!("no letter of {:?} holds the files", st.letters));
+    check(l, "files read from an opened image");
+    assert!(st.letters.chars().any(|l| std::fs::read_to_string(format!("{l}:\\after.txt")).is_ok_and(|t| t == "after")), "both partitions are open");
+    std::fs::remove_file(&state).unwrap();
+    let until = Instant::now() + Duration::from_secs(90);
+    let status = loop {
+        if let Some(s) = helper.try_wait().unwrap() {
+            break s;
+        }
+        assert!(Instant::now() < until, "the helper did not close the image");
+        std::thread::sleep(Duration::from_millis(300));
+    };
+    assert!(status.success(), "the helper ended with {status}");
+    assert!(!std::env::temp_dir().join(format!("RustPartitionManager open {}.vhdx", std::process::id())).exists(), "the temporary image is deleted");
+    assert_eq!(stamp(&whole), was, "the image itself was not written");
+    say("the opened image is closed, and the backup is as it was");
+    let _ = std::fs::remove_dir_all(&inc);
+
+    // 15. a network folder: this PC's own share reached as \\localhost\..., an image saved
+    // there, then one of changes over it, then put back
+    let share_dir = dir.join("share");
+    let _ = std::fs::remove_dir_all(&share_dir);
+    std::fs::create_dir_all(&share_dir).unwrap();
+    let share = format!("rpm-test-{}", std::process::id());
+    ps(&format!(
+        "New-SmbShare -Name '{share}' -Path '{}' -FullAccess ([Security.Principal.WindowsIdentity]::GetCurrent().Name) | Out-Null",
+        share_dir.display().to_string().replace('\'', "''")
+    ));
+    struct Unshare(String);
+    impl Drop for Unshare {
+        fn drop(&mut self) {
+            let _ = rpm_win::storage::run(&format!("Remove-SmbShare -Name '{}' -Force", self.0));
+        }
+    }
+    let _unshare = Unshare(share.clone());
+    let unc = format!(r"\\localhost\{share}");
+    let full = format!(r"{unc}\n 2026-12-01 0300.vhdx");
+    let changes = format!(r"{unc}\n 2026-12-02 0300 changes.vhdx");
+    let p = labeled(a.disk, "RPMTEST");
+    let plan = [Op::SaveImage { disk: a.disk, part: Some(target(&p, a.disk)), path: full.clone(), parent: None }];
+    planned(&plan);
+    run(&plan);
+    std::fs::write(format!("{la}:\\rpm-test\\changed-2.bin"), content(998, 3 * MIB)).unwrap();
+    let plan = [Op::SaveImage { disk: a.disk, part: Some(target(&p, a.disk)), path: changes.clone(), parent: Some(full.clone()) }];
+    planned(&plan);
+    run(&plan);
+    let size = rpm_win::system::image_size(Path::new(&changes)).unwrap();
+    let plan = [Op::RestoreImage { path: changes.clone(), disk: b.disk, size }];
+    planned(&plan);
+    run(&plan);
+    let l = lettered(b.disk, "RPMTEST");
+    check(l, "an image of changes on a network share, restored");
+    assert_eq!(std::fs::read(format!("{l}:\\rpm-test\\changed-2.bin")).unwrap(), content(998, 3 * MIB));
+    // a user name Windows does not know is refused, with Windows' own reason
+    let refused = rpm_win::net::connect(&format!(r"\\127.0.0.1\{share}"), "rpm-no-such-user", "wrong");
+    assert!(refused.as_ref().is_err_and(|e| !e.is_empty()), "an unknown user connected");
+    say(&format!("a wrong user name is refused: {}", refused.err().unwrap_or_default()));
+    drop(_unshare);
+    let _ = std::fs::remove_dir_all(&share_dir);
+
+    // 16. the notification task registers as every signed-in user, without administrator rights
+    let folder = r"\Rust Partition Manager Test\";
+    let script = crate::backup::notify_task_script(Path::new(r"C:\Program Files\RustPartitionManager\rpm.exe")).replace(crate::backup::TASK_FOLDER, folder);
+    ps(&script);
+    let got = ps(&format!(
+        "$t = Get-ScheduledTask -TaskPath '{folder}' -TaskName 'notify'\n\
+         \"RESULT=$($t.Principal.GroupId)|$($t.Principal.RunLevel)|$($t.Triggers[0].CimClass.CimClassName)\"\n\
+         Unregister-ScheduledTask -TaskPath '{folder}' -TaskName 'notify' -Confirm:$false"
+    ));
+    let line = got.lines().find_map(|l| l.strip_prefix("RESULT=")).unwrap_or_default().to_string();
+    say(&format!("the notification task: {line}"));
+    assert!(line.contains("|Limited|MSFT_TaskLogonTrigger") && !line.starts_with('|'), "{line}");
 
     drop((a, b));
     say("all real-disk checks passed");

@@ -12,6 +12,11 @@
 //! while Windows keeps running. On NTFS only the clusters in use are copied (the volume's
 //! free-space bitmap says which), so a half-empty partition copies in half the time.
 //!
+//! BitLocker volumes are read from the disk as they are, still encrypted, under a lock: a shadow
+//! copy or the volume itself would hand out the decrypted data. Their copies open with the same
+//! password or recovery key; a moved one has its protection suspended meanwhile, so it comes
+//! back unlocked, and resumed after.
+//!
 //! Everything here needs administrator rights; the window runs it in the elevated helper.
 
 use crate::disks::{self, Device};
@@ -202,7 +207,9 @@ struct Checkpoints<'a> {
 #[allow(clippy::too_many_arguments)]
 fn copy_pieces(src: &Device, src_base: u64, dst: &Device, dst_base: u64, pieces: &[(u64, u64)], total: u64, mut journal: Option<Checkpoints>, progress: Progress) -> Result<(), String> {
     let mut done = 0u64;
-    let mut buf = Buf::new(pieces.iter().map(|p| p.1).max().unwrap_or(CHUNK).max(4096));
+    let buf_len = pieces.iter().map(|p| p.1).max().unwrap_or(CHUNK).max(4096);
+    let mut buf = Buf::new(buf_len);
+    let mut theirs: Option<Buf> = None;
     let mut last = std::time::Instant::now();
     let mut saved_at = std::time::Instant::now();
     // the source stretch the pieces since the last checkpoint came from
@@ -240,7 +247,15 @@ fn copy_pieces(src: &Device, src_base: u64, dst: &Device, dst_base: u64, pieces:
         let b = buf.get(n);
         read_at(src, src_base + o, b)?;
         sums.push((o, n, crc32fast::hash(b)));
-        write_at(dst, dst_base + o, b)?;
+        if only_changes() {
+            // what is already there (an earlier image, read through) is not written again
+            let old = theirs.get_or_insert_with(|| Buf::new(buf_len)).get(n);
+            read_at(dst, dst_base + o, old)?;
+            let b = buf.get(n);
+            write_changes(dst, dst_base + o, b, old)?;
+        } else {
+            write_at(dst, dst_base + o, b)?;
+        }
         done += n;
         if last.elapsed().as_millis() >= 250 {
             last = std::time::Instant::now();
@@ -254,6 +269,56 @@ fn copy_pieces(src: &Device, src_base: u64, dst: &Device, dst_base: u64, pieces:
     }
     progress(total, total);
     Ok(())
+}
+
+/// Write only the stretches of `new` (64 KiB at a time) that differ from `old`, what `dst` holds
+/// there now.
+fn write_changes(dst: &Device, at: u64, new: &[u8], old: &[u8]) -> Result<(), String> {
+    const STEP: usize = 64 * 1024;
+    let mut i = 0;
+    while i < new.len() {
+        let same = |k: usize| {
+            let e = (k + STEP).min(new.len());
+            new[k..e] == old[k..e]
+        };
+        if same(i) {
+            i += STEP;
+            continue;
+        }
+        // a run of differing steps in one write
+        let mut e = i + STEP;
+        while e < new.len() && !same(e) {
+            e += STEP;
+        }
+        let e = e.min(new.len());
+        write_at(dst, at + i as u64, &new[i..e])?;
+        i = e;
+    }
+    Ok(())
+}
+
+thread_local! {
+    static ONLY_CHANGES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn only_changes() -> bool {
+    ONLY_CHANGES.with(|c| c.get())
+}
+
+/// While one lives, copies write only what differs from what the destination already holds.
+struct OnlyChanges;
+
+impl OnlyChanges {
+    fn on() -> OnlyChanges {
+        ONLY_CHANGES.with(|c| c.set(true));
+        OnlyChanges
+    }
+}
+
+impl Drop for OnlyChanges {
+    fn drop(&mut self) {
+        ONLY_CHANGES.with(|c| c.set(false));
+    }
 }
 
 /// Read back what was written and compare it with what was read. The device is opened without
@@ -428,6 +493,15 @@ fn source(disk: u32, p: &Partition) -> Result<Source, String> {
     let fs = p.volume.as_ref().and_then(|v| v.fs_kind());
     let path = p.volume.as_ref().map(|v| v.path.clone()).filter(|s| !s.is_empty());
     let whole = vec![(0, p.size)];
+    if bitlocker_at(disk, p.offset)? {
+        // every sector, as it is on the disk, while nothing uses the volume
+        let lock = match &path {
+            Some(path) => Some(lock(path, &volume_name(p))?),
+            None => None,
+        };
+        crate::log::line(&format!("{} is encrypted with BitLocker: copied as it is on the disk", volume_name(p)));
+        return Ok(Source { base: p.offset, ranges: whole, fs: None, shadow: None, _lock: lock, disk: Some(open(&disk_path(disk), false)?) });
+    }
     let Some(path) = path else {
         return Ok(Source { base: p.offset, ranges: whole, fs, shadow: None, _lock: None, disk: Some(open(&disk_path(disk), false)?) });
     };
@@ -584,32 +658,33 @@ fn settle(disk: u32, offset: u64, letter: Option<char>) -> Result<(), String> {
 
 /// Carry out a raw operation (see `Op::raw`), or a style conversion that keeps partitions.
 /// Returns a note for the window, like storage::execute.
-/// The planner refuses BitLocker volumes it knows about; this catches the rest (a volume without a
-/// drive letter, or one encrypted since the disks were read) from the partition's first sector.
-fn refuse_bitlocker(disk: u32, p: &Partition) -> Result<(), String> {
+/// Whether the partition at `offset` is a BitLocker volume, from its first sector: the disks'
+/// own view may not say (a volume without a letter, or one encrypted since they were read).
+fn bitlocker_at(disk: u32, offset: u64) -> Result<bool, String> {
     let dev = open(&disk_path(disk), false)?;
     let sector = sector_size(&dev)?;
     let mut buf = Buf::new(sector);
-    read_at(&dev, p.offset, buf.get(sector))?;
-    if bootsect::bitlocker(buf.get(sector)) {
-        return Err(format!(
-            "{} is encrypted with BitLocker, so its sectors are not copied raw. Turn BitLocker off for it (Control Panel, BitLocker Drive Encryption), then try again",
-            volume_name(p)
-        ));
-    }
-    Ok(())
+    read_at(&dev, offset, buf.get(sector))?;
+    Ok(bootsect::bitlocker(buf.get(sector)))
+}
+
+/// Suspend or resume BitLocker protection on the partition at `offset`. Suspending says whether
+/// there was protection to suspend (and so to resume afterwards).
+fn bitlocker_protection(disk: u32, offset: u64, protect: bool) -> Result<bool, String> {
+    let out = storage::run(&script::bitlocker(disk, offset, protect))?;
+    Ok(out.contains("RESULT=suspended"))
 }
 
 pub fn execute(op: &Op, progress: Progress) -> Result<String, String> {
     match op {
         Op::Move { at, new_offset } => move_partition(at, *new_offset, progress),
         Op::Copy { at, disk, offset, letter } => copy_partition(at, *disk, *offset, *letter, progress),
-        Op::CloneDisk { src, dst } => clone_disk(*src, *dst, progress),
+        Op::CloneDisk { src, dst, fit } => clone_disk(*src, *dst, fit.as_ref(), progress),
         Op::Recover { disk, offset, size, fs, letter } => recover(*disk, *offset, *size, *fs, *letter),
         Op::ConvertStyle { disk, style } => convert_keep(*disk, *style),
         Op::RestoreTable { disk, size, layout, letters } => restore_table(*disk, *size, layout, letters),
         Op::ResumeMove { disk, from, to, size } => resume_move(*disk, *from, *to, *size, progress),
-        Op::SaveImage { disk, part, path } => save_image(*disk, part.as_ref(), path, progress),
+        Op::SaveImage { disk, part, path, parent } => save_image(*disk, part.as_ref(), path, parent.as_deref(), progress),
         Op::RestoreImage { path, disk, size } => restore_image(path, *disk, *size, progress),
         Op::EraseDisk { disk, size, firmware } => erase_disk(*disk, *size, *firmware, progress),
         _ => Err("not a disk-engine operation".into()),
@@ -619,31 +694,52 @@ pub fn execute(op: &Op, progress: Progress) -> Result<String, String> {
 fn move_partition(at: &Target, to: u64, progress: Progress) -> Result<String, String> {
     let d = fresh(at.disk)?;
     let p = find(&d, at)?;
-    refuse_bitlocker(at.disk, &p)?;
+    let encrypted = bitlocker_at(at.disk, p.offset)?;
+    if encrypted && p.is_windows() {
+        return Err("Windows runs from this BitLocker volume, so it is not moved".into());
+    }
     let recovery = p.kind == Kind::Recovery;
     if recovery {
         // Windows finds its recovery tools by where they are: it keeps a copy on C: meanwhile
         let _ = storage::run(&script::winre(false));
     }
-    let r = move_inner(&d, &p, to, progress);
+    // suspended, BitLocker opens the volume by itself wherever it lands
+    let suspended = encrypted && bitlocker_protection(at.disk, p.offset, false)?;
+    let r = move_inner(&d, &p, to, encrypted, suspended, progress);
     let mut note = String::new();
     if recovery && storage::run(&script::winre(true)).is_err() {
         note = "winre".into();
     }
+    if suspended {
+        match &r {
+            Ok(()) => {
+                if bitlocker_protection(at.disk, to, true).is_err() {
+                    note = "bitlocker-suspended".into();
+                }
+            }
+            // stopped part-way: protection comes back when the move is finished
+            Err(_) if load_journal(at.disk).is_some() => {}
+            Err(_) => {
+                let _ = bitlocker_protection(at.disk, p.offset, true);
+            }
+        }
+    }
     r.map(|_| note)
 }
 
-fn move_inner(d: &Disk, p: &Partition, to: u64, progress: Progress) -> Result<(), String> {
+fn move_inner(d: &Disk, p: &Partition, to: u64, encrypted: bool, suspended: bool, progress: Progress) -> Result<(), String> {
     let dev = open(&disk_path(d.number), true)?;
     let sector = sector_size(&dev)?;
     let table = read_layout(&dev)?;
     let index = table.entries.iter().position(|e| e.offset == p.offset && e.length > 0).ok_or("the partition is not in the table")?;
     // Lock first: from here nothing else writes to it. The in-use map is read before dismounting.
     let mut ranges = vec![(0, p.size)];
-    let lock = match p.volume.as_ref().map(|v| v.path.clone()).filter(|s| !s.is_empty()) {
+    let volume_path = p.volume.as_ref().map(|v| v.path.clone()).filter(|s| !s.is_empty());
+    let mut lock = match volume_path.clone() {
         Some(path) => {
             let l = lock(&path, &volume_name(p))?;
-            if p.volume.as_ref().and_then(|v| v.fs_kind()) == Some(Fs::Ntfs) {
+            // (a BitLocker volume's map is of its decrypted view: all of it moves)
+            if !encrypted && p.volume.as_ref().and_then(|v| v.fs_kind()) == Some(Fs::Ntfs) {
                 let mut boot = Buf::new(4096);
                 if read_at(&l.0, 0, boot.get(4096)).is_ok()
                     && let Some(r) = bootsect::ntfs_cluster(boot.get(4096)).and_then(|c| used_ranges(&l.0, c, p.size)) {
@@ -675,7 +771,8 @@ fn move_inner(d: &Disk, p: &Partition, to: u64, progress: Progress) -> Result<()
         gpt_type: e.gpt_type,
         attributes: e.attributes,
         mbr_type: e.mbr_type,
-        fs: p.volume.as_ref().and_then(|v| v.fs_kind()),
+        // its first sector is BitLocker's own, not a file system's to update
+        fs: if encrypted { None } else { p.volume.as_ref().and_then(|v| v.fs_kind()) },
         letter: p.letter(),
         // towards the end of the disk over itself: the last part first, so nothing is
         // overwritten before it is read
@@ -684,6 +781,8 @@ fn move_inner(d: &Disk, p: &Partition, to: u64, progress: Progress) -> Result<()
         piece: CHUNK.min(span),
         span,
         done: 0,
+        bitlocker: suspended,
+        encrypted,
     };
     let journaled = journal_dir().is_some();
     if journaled {
@@ -696,6 +795,10 @@ fn move_inner(d: &Disk, p: &Partition, to: u64, progress: Progress) -> Result<()
             let _ = write_layout(&dev, &table);
             delete_journal(d.number);
             return Err(e);
+        }
+        if encrypted && volume_path.is_some() {
+            // the disk is set aside next, which a held volume would stop
+            drop(lock.take());
         }
     }
     run_move(&dev, &mut j, journaled, progress)?;
@@ -714,6 +817,12 @@ fn run_move(dev: &Device, j: &mut MoveJournal, journaled: bool, progress: Progre
         j.length, j.from, j.to, j.done, j.span
     ));
     let started = std::time::Instant::now();
+    // BitLocker guards its own blocks on the disk for as long as Windows has the volume, locked
+    // or hidden: the disk is set aside (its volumes gone) while the bytes move
+    if j.encrypted {
+        storage::run(&script::take_offline(j.disk)).map_err(|e| format!("Windows did not set disk {} aside for the move: {e}", j.disk))?;
+        crate::log::line(&format!("disk {} is offline while the encrypted volume moves", j.disk));
+    }
     let copied = if journaled {
         let mut state = j.clone();
         let mut save = |done: u64| {
@@ -730,8 +839,11 @@ fn run_move(dev: &Device, j: &mut MoveJournal, journaled: bool, progress: Progre
     };
     crate::log::line(&format!("copying ended after {:.1} s", started.elapsed().as_secs_f64()));
     if let Err(e) = copied {
+        // an encrypted volume's disk stays aside: online, Windows would find BitLocker's start
+        // where the volume was and could rewrite its blocks there, over what has moved
+        let aside = if j.encrypted { format!(" Disk {} stays offline until then.", j.disk) } else { String::new() };
         return Err(if journaled {
-            format!("{e}. The move stopped part-way; its progress is saved, so it can be finished later (the app offers it when it starts)")
+            format!("{e}. The move stopped part-way; its progress is saved, so it can be finished later (the app offers it when it starts).{aside}")
         } else {
             e
         });
@@ -760,6 +872,10 @@ fn run_move(dev: &Device, j: &mut MoveJournal, journaled: bool, progress: Progre
     }
     if journaled {
         delete_journal(j.disk);
+    }
+    // only now, with nothing left where it was, does the disk come back
+    if j.encrypted {
+        storage::run(&script::bring_online(j.disk)).map_err(|e| format!("the volume moved, but disk {} did not come back online: {e}. Bring it online in Disk Management", j.disk))?;
     }
     Ok(())
 }
@@ -790,6 +906,9 @@ fn resume_move(disk: u32, from: u64, to: u64, size: u64, progress: Progress) -> 
     }
     run_move(&dev, &mut j, true, progress)?;
     settle(disk, j.to, j.letter)?;
+    if j.bitlocker && bitlocker_protection(disk, j.to, true).is_err() {
+        return Ok("bitlocker-suspended".into());
+    }
     Ok(String::new())
 }
 
@@ -824,6 +943,12 @@ pub struct MoveJournal {
     pub span: u64,
     /// Bytes on the disk at the last checkpoint.
     pub done: u64,
+    /// BitLocker protection was suspended for the move, to be resumed when it ends.
+    #[serde(default)]
+    pub bitlocker: bool,
+    /// Encrypted with BitLocker: the disk is set aside while the bytes move.
+    #[serde(default)]
+    pub encrypted: bool,
 }
 
 impl MoveJournal {
@@ -913,7 +1038,6 @@ pub fn unfinished_moves(dir: &std::path::Path) -> Vec<MoveJournal> {
 fn copy_partition(at: &Target, disk: u32, offset: u64, letter: Option<char>, progress: Progress) -> Result<String, String> {
     let sd = fresh(at.disk)?;
     let p = find(&sd, at)?;
-    refuse_bitlocker(at.disk, &p)?;
     let src = source(at.disk, &p)?;
     let dst = open(&disk_path(disk), true)?;
     let sector = sector_size(&dst)?;
@@ -942,22 +1066,133 @@ fn copy_partition(at: &Target, disk: u32, offset: u64, letter: Option<char>, pro
     settle(disk, offset, letter).map(|_| String::new())
 }
 
-fn clone_disk(src: u32, dst: u32, progress: Progress) -> Result<String, String> {
+fn clone_disk(src: u32, dst: u32, fit: Option<&ops::Fit>, progress: Progress) -> Result<String, String> {
     // A copy of the disk Windows runs from keeps its identity (disk and partition ids), so it
     // starts like the original; Windows keeps it offline while both are connected.
-    let keep = fresh(src)?.partitions.iter().any(Partition::is_windows);
-    clone_inner(src, dst, keep, progress)?;
-    Ok(if keep { "clone-boot".into() } else { String::new() })
+    let sd = fresh(src)?;
+    let windows = sd.partitions.iter().any(Partition::is_windows);
+    // (the real-disk tests take that path on disks of their own: debug builds only)
+    let keep = windows || (cfg!(debug_assertions) && std::env::var_os("RPM_TEST_KEEP_IDENTITY").is_some());
+    let mut notes: Vec<&str> = Vec::new();
+    if keep {
+        notes.push("clone-boot");
+    }
+    let Some(f) = fit else {
+        clone_inner(src, dst, keep, None, progress)?;
+        return Ok(notes.join(" "));
+    };
+    let p = sd.partitions.iter().find(|p| p.offset == f.offset).cloned().ok_or("the partition to resize is no longer there")?;
+    let delta = f.size as i64 - p.size as i64;
+    let shift = (p.end(), delta);
+    // Windows finds its recovery environment by where its partition is. When that partition
+    // moves on the copy, the environment is turned off while the copy is made (Windows keeps it
+    // on C: meanwhile), and the copy carries a task that turns it on at its first start.
+    let recovery_moves = windows && sd.partitions.iter().any(|q| q.kind == Kind::Recovery && q.offset >= p.end());
+    let winre = recovery_moves && storage::run(&script::winre_state()).is_ok_and(|o| o.contains("RESULT=1"));
+    if winre {
+        storage::run(&script::winre(false))?;
+        if let Err(e) = storage::run(&script::after_clone_task(true)) {
+            let _ = storage::run(&script::winre(true));
+            return Err(e);
+        }
+        // the task's registry entries reach the disk before the snapshot is taken
+        std::thread::sleep(std::time::Duration::from_secs(8));
+    }
+    let r = if delta < 0 { clone_smaller(src, dst, keep, &p, f, shift, progress) } else { clone_larger(src, dst, keep, &p, f, shift, progress) };
+    if winre {
+        let _ = storage::run(&script::after_clone_task(false));
+        if storage::run(&script::winre(true)).is_err() {
+            notes.push("winre");
+        }
+    }
+    if r? {
+        notes.push("fit-source-smaller");
+    }
+    Ok(notes.join(" "))
+}
+
+/// Onto a smaller disk: Windows shrinks the partition on the source first (it moves the files
+/// past the new end, as Disk Management does), the copy is made, and the source grows back.
+/// Says whether the source stayed smaller (its files are all there; the space is unallocated).
+fn clone_smaller(src: u32, dst: u32, keep: bool, p: &Partition, f: &ops::Fit, shift: (u64, i64), progress: Progress) -> Result<bool, String> {
+    let at = Target { disk: src, offset: p.offset, size: p.size };
+    let out = storage::run(&script::supported_size(&at))?;
+    let min = out.split_whitespace().next().and_then(|n| n.parse::<u64>().ok()).ok_or("Windows did not say how far the partition can shrink")?;
+    if min > f.size {
+        return Err(format!(
+            "Windows can shrink {} only to {} MB now, so the copy would not fit: files it cannot move (the page file, the hibernation file, restore points) sit past that. Turn hibernation and System Restore off for a while, or choose a larger disk",
+            volume_name(p),
+            min.div_ceil(MIB)
+        ));
+    }
+    crate::log::line(&format!("shrinking {} to {} bytes for the copy (Windows can go down to {min})", volume_name(p), f.size));
+    storage::run(&script::script(&Op::Resize { at, new_size: f.size }))?;
+    let copied = clone_inner(src, dst, keep, Some(shift), progress);
+    let back = storage::run(&script::script(&Op::Resize { at: Target { disk: src, offset: p.offset, size: f.size }, new_size: p.size }));
+    if let Err(e) = &back {
+        crate::log::line(&format!("{} could not grow back to its size: {e}", volume_name(p)));
+    }
+    copied.map(|_| back.is_err())
+}
+
+/// Onto a larger disk: the copy is made with a new identity, so Windows mounts it and grows the
+/// partition into the room after it; then it takes the source's identity back if it keeps it.
+fn clone_larger(src: u32, dst: u32, keep: bool, p: &Partition, f: &ops::Fit, shift: (u64, i64), progress: Progress) -> Result<bool, String> {
+    let source_table = read_layout(&open(&disk_path(src), false)?)?;
+    clone_inner(src, dst, false, Some(shift), progress)?;
+    let grown = storage::run(&script::script(&Op::Resize { at: Target { disk: dst, offset: p.offset, size: p.size }, new_size: f.size }));
+    if keep {
+        take_identity(dst, &source_table, shift)?;
+    }
+    grown.map_err(|e| format!("the copy is complete, but its partition could not grow: {e}"))?;
+    Ok(false)
+}
+
+/// Give a copy its source's disk and partition ids (the copy's partitions are where `shift`
+/// put them). Windows then keeps it offline while both disks are connected.
+fn take_identity(dst: u32, source: &Layout, shift: (u64, i64)) -> Result<(), String> {
+    let dd = fresh(dst)?;
+    let mut locks = Vec::new();
+    for p in &dd.partitions {
+        if let Some(path) = p.volume.as_ref().map(|v| v.path.clone()).filter(|s| !s.is_empty()) {
+            let l = lock(&path, &volume_name(p))?;
+            l.dismount();
+            locks.push(l);
+        }
+    }
+    let dev = open(&disk_path(dst), true)?;
+    let mut t = read_layout(&dev)?;
+    if t.style == Style::Gpt {
+        t.disk_id = source.disk_id;
+        for e in source.entries.iter().filter(|e| e.length > 0) {
+            if let Some(c) = t.entries.iter_mut().find(|c| c.length > 0 && c.offset == shifted(e.offset, Some(shift))) {
+                c.gpt_id = e.gpt_id;
+            }
+        }
+    } else {
+        t.signature = source.signature;
+    }
+    write_layout(&dev, &t)?;
+    drop(locks);
+    crate::log::line(&format!("disk {dst} has its source's identity again"));
+    Ok(())
+}
+
+/// Where a partition starting at `offset` lands on a clone: after the resized one (`shift`:
+/// its old end, and by how much it changed), it moves by the change.
+fn shifted(offset: u64, shift: Option<(u64, i64)>) -> u64 {
+    match shift {
+        Some((end, delta)) if offset >= end => offset.saturating_add_signed(delta),
+        _ => offset,
+    }
 }
 
 /// Replace everything on `dst` with the partitions of `src`; `keep`: with `src`'s disk and
-/// partition ids, else new ones.
-fn clone_inner(src: u32, dst: u32, keep_identity: bool, progress: Progress) -> Result<(), String> {
+/// partition ids, else new ones. `shift`: the partitions after one that changed size go
+/// where `shifted` says.
+fn clone_inner(src: u32, dst: u32, keep_identity: bool, shift: Option<(u64, i64)>, progress: Progress) -> Result<(), String> {
     let sd = fresh(src)?;
     let dd = fresh(dst)?;
-    for p in &sd.partitions {
-        refuse_bitlocker(src, p)?;
-    }
     let s_dev = open(&disk_path(src), false)?;
     let source_table = read_layout(&s_dev)?;
     let d_dev = open(&disk_path(dst), true)?;
@@ -991,15 +1226,26 @@ fn clone_inner(src: u32, dst: u32, keep_identity: bool, progress: Progress) -> R
     let mut before = 0u64;
     for p in parts {
         let s = source(src, p)?;
+        let to = shifted(p.offset, shift);
         let mut report = |d: u64, t: u64| progress(before + d * p.size / t.max(1), total);
-        copy(s.dev(), s.base, &d_dev, p.offset, &s.ranges, false, &mut report)?;
+        copy(s.dev(), s.base, &d_dev, to, &s.ranges, false, &mut report)?;
+        if to != p.offset && matches!(s.fs, Some(Fs::Ntfs | Fs::Fat32)) {
+            // a moved boot sector says where it now is, as a move's does
+            patch_sector(&d_dev, to, sector, |b| bootsect::set_position(b, to / sector))?;
+            if s.fs == Some(Fs::Fat32) {
+                patch_sector(&d_dev, to + 6 * sector, sector, |b| bootsect::set_position(b, to / sector))?;
+            }
+        }
         if s.fs == Some(Fs::Ntfs) {
-            finish_ntfs(&d_dev, p.offset, sector)?;
+            finish_ntfs(&d_dev, to, sector)?;
         }
         before += p.size;
     }
     // the table last
     let mut t = source_table.clone();
+    for e in t.entries.iter_mut().filter(|e| e.length > 0) {
+        e.offset = shifted(e.offset, shift);
+    }
     if t.style == Style::Gpt {
         t.entries.retain(|e| e.length > 0);
         // the usable range is the destination's own, as Windows laid out its new table
@@ -1042,20 +1288,34 @@ fn image_disk(script: &str) -> Result<u32, String> {
 /// A disk, or one partition, into a new VHDX file. A disk image is exact (its disk and
 /// partition ids too); a partition image is a disk of its own with that one partition. An
 /// image left unfinished is deleted.
-fn save_image(disk: u32, part: Option<&Target>, path: &str, progress: Progress) -> Result<String, String> {
+fn save_image(disk: u32, part: Option<&Target>, path: &str, parent: Option<&str>, progress: Progress) -> Result<String, String> {
     let d = fresh(disk)?;
     let size = match part {
         Some(at) => at.size + 2 * MIB,
         None => d.size,
     };
-    let n = image_disk(&script::image_create(path, size))?;
+    let n = match parent {
+        // the earlier image's disk, seen through a new file that keeps only what is written
+        Some(parent) => {
+            let n = image_disk(&script::image_create_child(path, parent))?;
+            if fresh(n)?.size != size {
+                let _ = storage::run(&script::image_detach(path, true));
+                return Err("the earlier image is of another size, so it cannot be the base of this one".into());
+            }
+            n
+        }
+        None => image_disk(&script::image_create(path, size))?,
+    };
     crate::log::line(&format!("the image {path} is attached as disk {n}"));
+    // over an earlier image, only what differs is written
+    let _only_changes = parent.map(|_| OnlyChanges::on());
     let made = match part {
         Some(at) => open(&disk_path(n), true)
             .and_then(|dev| create_table(&dev, Style::Gpt, 0, new_id()))
             .and_then(|_| copy_partition(at, n, MIB, None, progress).map(|_| ())),
-        None => clone_inner(disk, n, true, progress),
+        None => clone_inner(disk, n, true, None, progress),
     };
+    drop(_only_changes);
     let detached = storage::run(&script::image_detach(path, made.is_err()));
     made?;
     detached.map_err(|e| format!("the image was written but could not be detached: {e}"))?;
@@ -1077,7 +1337,7 @@ fn restore_image(path: &str, disk: u32, size: u64, progress: Progress) -> Result
         if img.size != size {
             return Err("the image file changed since it was chosen".to_string());
         }
-        clone_inner(n, disk, true, progress)
+        clone_inner(n, disk, true, None, progress)
     });
     let _ = storage::run(&script::image_detach(path, false));
     put?;
@@ -1581,6 +1841,8 @@ mod tests {
             piece: MIB,
             span: MIB,
             done: 5 * MIB,
+            bitlocker: false,
+            encrypted: false,
         };
         save_journal(&j).unwrap();
         assert_eq!(load_journal(7), Some(j.clone()));

@@ -81,7 +81,15 @@ pub fn script(op: &Op) -> String {
         }
         Op::Resize { at, new_size } => {
             s.push_str(&find(at));
-            s.push_str(&format!("Resize-Partition -DiskNumber $p.DiskNumber -PartitionNumber $p.PartitionNumber -Size {new_size}\n"));
+            // BitLocker: Windows resizes an encrypted volume in place; its protection is
+            // suspended meanwhile and put back however the resize ends
+            s.push_str(BITLOCKER_FIND);
+            s.push_str(&format!(
+                "$was = $bl -and ((Invoke-CimMethod -InputObject $bl -MethodName GetProtectionStatus).ProtectionStatus -eq 1)\n\
+                 if ($was) {{ $r = Invoke-CimMethod -InputObject $bl -MethodName DisableKeyProtectors; if ($r.ReturnValue -ne 0) {{ throw \"BitLocker protection could not be suspended (code $($r.ReturnValue)).\" }} }}\n\
+                 try {{ Resize-Partition -DiskNumber $p.DiskNumber -PartitionNumber $p.PartitionNumber -Size {new_size} }}\n\
+                 finally {{ if ($was) {{ Invoke-CimMethod -InputObject $bl -MethodName EnableKeyProtectors | Out-Null }} }}\n"
+            ));
         }
         Op::SetLetter { at, letter } => {
             s.push_str(&find(at));
@@ -313,6 +321,74 @@ if ($LASTEXITCODE -ne 0) {{ throw ("reagentc: " + ($out.Trim() -split "`n" | Sel
     ))
 }
 
+/// After `$p` is found: `$bl`, its BitLocker volume (Win32_EncryptableVolume), or $null when it
+/// has none or this Windows has no BitLocker.
+const BITLOCKER_FIND: &str = "$bl = $null\n\
+$id = @($p.AccessPaths) | Where-Object { $_ -like '\\\\?\\Volume*' } | Select-Object -First 1\n\
+if ($id) { try { $bl = Get-CimInstance -Namespace 'root\\cimv2\\Security\\MicrosoftVolumeEncryption' -ClassName Win32_EncryptableVolume -ErrorAction Stop | Where-Object { $_.DeviceID -eq $id } | Select-Object -First 1 } catch { } }\n";
+
+/// Suspend (`protect` false) or resume the BitLocker protection of the partition at `offset`.
+/// Suspended, the volume opens without its password or recovery key wherever it is, so it comes
+/// back unlocked after a move. Prints RESULT=suspended when it suspended protection that was on
+/// (only then is it resumed afterwards), RESULT=none otherwise.
+pub fn bitlocker(disk: u32, offset: u64, protect: bool) -> String {
+    let mut body = format!(
+        "Update-Disk -Number {disk}\n$p = Get-Partition -DiskNumber {disk} | Where-Object {{ $_.Offset -eq {offset} }}\nif (-not $p) {{ throw 'No partition starts at offset {offset} on disk {disk}.' }}\n"
+    );
+    body.push_str(BITLOCKER_FIND);
+    if protect {
+        body.push_str(
+            "if (-not $bl) { throw 'Windows does not show the volume as BitLocker-encrypted.' }\n\
+             $r = Invoke-CimMethod -InputObject $bl -MethodName EnableKeyProtectors\n\
+             if ($r.ReturnValue -ne 0) { throw \"BitLocker protection could not be resumed (code $($r.ReturnValue)).\" }\n\
+             Write-Output 'RESULT=resumed'\n",
+        );
+    } else {
+        body.push_str(
+            "if ($bl -and ((Invoke-CimMethod -InputObject $bl -MethodName GetProtectionStatus).ProtectionStatus -eq 1)) {\n\
+             $r = Invoke-CimMethod -InputObject $bl -MethodName DisableKeyProtectors\n\
+             if ($r.ReturnValue -ne 0) { throw \"BitLocker protection could not be suspended (code $($r.ReturnValue)).\" }\n\
+             Write-Output 'RESULT=suspended'\n\
+             } else { Write-Output 'RESULT=none' }\n",
+        );
+    }
+    wrap(&body)
+}
+
+/// Whether Windows' recovery environment is on (RESULT=1) or off (RESULT=0), from its own
+/// settings file, which reads the same in every language.
+pub fn winre_state() -> String {
+    wrap(
+        r#"$f = "$env:SystemRoot\System32\Recovery\ReAgent.xml"
+$on = $false
+if (Test-Path -LiteralPath $f) { $on = ([xml](Get-Content -LiteralPath $f -Raw)).WindowsRE.InstallState.state -eq '1' }
+Write-Output ("RESULT=" + [int]$on)
+"#,
+    )
+}
+
+/// The task a clone of the Windows disk carries: at its first start it turns Windows' recovery
+/// environment on again (it was off while the copy was made, since its partition moved), then
+/// removes itself. It is registered on the original just before the copy and removed from it
+/// right after, so only the copy keeps it.
+pub fn after_clone_task(register: bool) -> String {
+    let name = "'after-clone'";
+    let folder = r"'\Rust Partition Manager\'";
+    if register {
+        wrap(&format!(
+            r#"$cmd = "& `"$env:SystemRoot\System32\reagentc.exe`" /enable; Unregister-ScheduledTask -TaskPath {folder} -TaskName {name} -Confirm:`$false"
+$a = New-ScheduledTaskAction -Execute "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -Argument "-NoProfile -WindowStyle Hidden -Command $cmd"
+$t = New-ScheduledTaskTrigger -AtStartup
+$s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 30)
+$pr = New-ScheduledTaskPrincipal -UserId 'S-1-5-18' -LogonType ServiceAccount -RunLevel Highest
+Register-ScheduledTask -TaskPath {folder} -TaskName {name} -Action $a -Trigger $t -Settings $s -Principal $pr -Force | Out-Null
+"#
+        ))
+    } else {
+        wrap(&format!("Unregister-ScheduledTask -TaskPath {folder} -TaskName {name} -Confirm:$false -ErrorAction SilentlyContinue\n"))
+    }
+}
+
 /// Ask Windows how far a partition can shrink and grow (read-only).
 pub fn supported_size(at: &Target) -> String {
     let mut s = PRELUDE.replace("TOLERANCE", &ALIGN.to_string());
@@ -385,11 +461,59 @@ pub fn image_create(path: &str, size: u64) -> String {
     wrap(&body)
 }
 
+/// A new image holding only what differs from `parent` (a differencing VHDX: reading it reads
+/// through to the parent), attached as a disk. Both paths were checked by the planner.
+pub fn image_create_child(path: &str, parent: &str) -> String {
+    let mut body = format!(
+        "$img = {}\n$parent = {}\nif (Test-Path -LiteralPath $img) {{ throw 'The image file already exists.' }}\nif (-not (Test-Path -LiteralPath $parent)) {{ throw 'The earlier image is not there.' }}\n",
+        quote(path),
+        quote(parent)
+    );
+    body.push_str(&diskpart("create vdisk file=`\"$img`\" parent=`\"$parent`\"`r`nattach vdisk`r`n"));
+    body.push_str(IMAGE_NUMBER);
+    wrap(&body)
+}
+
 /// Attach an image file as a disk Windows will not write to.
 pub fn image_attach(path: &str) -> String {
     let mut body = format!("$img = {}\nif (-not (Test-Path -LiteralPath $img)) {{ throw 'The image file is not there.' }}\n", quote(path));
     body.push_str(&diskpart("select vdisk file=`\"$img`\"`r`nattach vdisk readonly`r`n"));
     body.push_str(IMAGE_NUMBER);
+    wrap(&body)
+}
+
+/// Open an image to read its files: a new image of changes over it (`child`, a temporary file)
+/// is attached, so whatever Windows writes when it mounts the volumes, and a new identity when
+/// the image's disk is connected too, go there and never into the backup. Its volumes get drive
+/// letters; prints them (RESULT=EF), or RESULT= when none has a file system Windows reads.
+pub fn image_open(child: &str, image: &str) -> String {
+    let mut body = format!(
+        "$img = {}\n$parent = {}\nif (-not (Test-Path -LiteralPath $parent)) {{ throw 'The image file is not there.' }}\nif (Test-Path -LiteralPath $img) {{ Remove-Item -LiteralPath $img -Force }}\n",
+        quote(child),
+        quote(image)
+    );
+    body.push_str(&diskpart("create vdisk file=`\"$img`\" parent=`\"$parent`\"`r`nattach vdisk`r`n"));
+    body.push_str(
+        r#"$d = Get-DiskImage -ImagePath $img | Get-Disk
+if ($null -eq $d) { throw 'The image was attached, but Windows shows no disk for it.' }
+# the same identity as a disk that is connected: Windows set it aside, and gives it a new one here
+if ($d.IsOffline) { Set-Disk -Number $d.Number -IsOffline $false }
+if ($d.IsReadOnly) { Set-Disk -Number $d.Number -IsReadOnly $false }
+$skip = '{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}', '{e3c9e316-0b5c-4db8-817d-f92df00215ae}', '{de94bba4-06d1-4d40-a16a-bfd50179d6ac}'
+$letters = ''
+foreach ($p in Get-Partition -DiskNumber $d.Number) {
+    if ($p.IsSystem -or $p.IsHidden -or $skip -contains $p.GptType -or $p.Type -eq 'Extended') { continue }
+    $v = $p | Get-Volume -ErrorAction SilentlyContinue
+    if ($null -eq $v -or -not $v.FileSystem) { continue }
+    if (-not $p.DriveLetter) {
+        try { $p | Add-PartitionAccessPath -AssignDriveLetter -ErrorAction Stop } catch { }
+        $p = Get-Partition -DiskNumber $d.Number -PartitionNumber $p.PartitionNumber
+    }
+    if ($p.DriveLetter) { $letters += $p.DriveLetter }
+}
+Write-Output "RESULT=$letters"
+"#,
+    );
     wrap(&body)
 }
 
@@ -425,6 +549,11 @@ pub fn usb_prepare(disk: u32, size: u64, label: &str) -> String {
          \"RESULT=$($p.DriveLetter)\"\n",
         quote(label)
     ))
+}
+
+/// Set a disk aside: Windows removes its volumes, and nothing guards their sectors any more.
+pub fn take_offline(disk: u32) -> String {
+    wrap(&format!("Set-Disk -Number {disk} -IsOffline $true\nif (-not (Get-Disk -Number {disk}).IsOffline) {{ throw 'Windows kept the disk online.' }}\n"))
 }
 
 /// Bring a disk Windows set aside (offline or read-only) back.
@@ -516,7 +645,7 @@ mod tests {
         assert!(s.contains("Update-Disk -Number 2") && s.contains("-NewDriveLetter K"));
         assert!(!settle(2, MIB, Some('1')).contains("NewDriveLetter"));
         assert!(winre(false).contains("/disable"));
-        assert!(script(&Op::CloneDisk { src: 0, dst: 1 }).contains("throw"));
+        assert!(script(&Op::CloneDisk { src: 0, dst: 1, fit: None }).contains("throw"));
     }
 
     #[test]
@@ -541,6 +670,8 @@ mod tests {
         assert!(s.contains("maximum=4 type=expandable"));
         assert!(s.contains("RESULT=$n"));
         assert!(image_attach(r"E:\a.vhdx").contains("attach vdisk readonly"));
+        let o = image_open(r"C:\Temp\open.vhdx", r"\\nas\b\Disk 1 2026-12-20 0300.vhdx");
+        assert!(o.contains(r"$parent = '\\nas\b\Disk 1 2026-12-20 0300.vhdx'") && o.contains("parent=") && o.contains("IsOffline $false"));
         assert!(image_detach(r"E:\a.vhdx", true).contains("Remove-Item -LiteralPath $img"));
         assert!(!image_detach(r"E:\a.vhdx", false).contains("Remove-Item -LiteralPath $img -Force"));
     }

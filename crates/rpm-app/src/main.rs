@@ -7,6 +7,8 @@
 //!   rpm.exe --install-update <m> <sig> <f>   elevated helper that installs a verified update
 //!   rpm.exe --surface <disk> <report>        elevated helper that reads a disk for bad sectors
 //!   rpm.exe --recover <disk> <quick|deep> <report>  elevated helper that looks for lost partitions
+//!   rpm.exe --backup <job> | --backups <jobs> | --notify   scheduled backups (see backup.rs)
+//!   rpm.exe --mount <image> <state> <pid> [job]   elevated helper that opens an image's files
 
 // First, so l! and lf! are in scope in every module below.
 #[macro_use]
@@ -16,6 +18,7 @@ mod apply;
 mod alerts;
 mod backup;
 mod crash;
+mod mount;
 mod tables;
 mod cli;
 mod space;
@@ -51,6 +54,9 @@ fn main() -> ExitCode {
         Some("--backup") => "scheduled backup",
         Some("--usb") => "USB installer helper",
         Some("--backups") => "backup schedule helper",
+        Some("--notify") => "backup notification",
+        Some("--mount") => "image files helper",
+        Some("--tools") => "window",
         Some("--test-panic") => "test",
         Some(_) => "command line",
     });
@@ -61,6 +67,9 @@ fn main() -> ExitCode {
         Some("--backup") => backup::run_helper(&args[1..]),
         Some("--usb") => usb::helper(&args[1..]),
         Some("--backups") => backup::save_helper(&args[1..]),
+        Some("--notify") => backup::notify_helper(),
+        Some("--mount") => mount::helper(&args[1..]),
+        Some("--tools") => ui::run(Some("tools")),
         Some("--install-update") => match (args.get(1), args.get(2), args.get(3)) {
             (Some(raw), Some(sig), Some(file)) => match update::install_verified(raw, sig, std::path::Path::new(file)) {
                 Ok(_) => ExitCode::SUCCESS,
@@ -74,6 +83,6 @@ fn main() -> ExitCode {
         #[cfg(feature = "shots")]
         Some("--shots") => ui::shots(std::path::Path::new(args.get(1).map(String::as_str).unwrap_or("shots")), args.get(2).map(String::as_str) == Some("en")),
         Some(_) => cli::run(&args),
-        None => ui::run(),
+        None => ui::run(None),
     }
 }

@@ -54,8 +54,15 @@ pub enum Op {
     Move { at: Target, new_offset: u64 },
     /// Copy a partition, sector by sector, into unallocated space on this disk or another.
     Copy { at: Target, disk: u32, offset: u64, letter: Option<char> },
-    /// Replace every partition on `dst` with a copy of those on `src` (a disk clone).
-    CloneDisk { src: u32, dst: u32 },
+    /// Replace every partition on `dst` with a copy of those on `src` (a disk clone). `fit`:
+    /// onto a disk of another size, one partition takes another size and those after it move
+    /// along (see `Fit`); without it every partition keeps its place and size.
+    CloneDisk {
+        src: u32,
+        dst: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fit: Option<Fit>,
+    },
     /// Bring back a partition found in unallocated space: its table entry is written again over
     /// data that were never erased.
     Recover { disk: u32, offset: u64, size: u64, fs: Fs, letter: Option<char> },
@@ -81,7 +88,15 @@ pub enum Op {
     /// Write a disk (`part` None) or one of its partitions to a new VHDX image file at `path`.
     /// Volumes in use are read through a shadow copy; on NTFS only the space in use is copied,
     /// and the file grows only as far as what is written. Windows opens the file as a disk.
-    SaveImage { disk: u32, part: Option<Target>, path: String },
+    /// `parent`: an earlier image of the same thing; the new file then holds only what changed
+    /// since (a differencing VHDX), and needs that one beside it to be opened.
+    SaveImage {
+        disk: u32,
+        part: Option<Target>,
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent: Option<String>,
+    },
     /// Put an image made by SaveImage on `disk`, replacing everything on it as a clone does.
     /// `size` is the image's disk size; the disk must be at least that large.
     RestoreImage { path: String, disk: u32, size: u64 },
@@ -93,6 +108,17 @@ pub enum Op {
         size: u64,
         firmware: bool,
     },
+}
+
+/// A clone onto a disk of another size: the partition at `offset` on the source becomes `size`
+/// bytes on the copy, and every partition after it moves by the difference (a whole number of
+/// 1 MiB steps, so they stay aligned as they were). Smaller: Windows first shrinks that
+/// partition on the source (moving its files below the new end), the copy is made, and the
+/// source grows back; larger: the copy grows once it is made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Fit {
+    pub offset: u64,
+    pub size: u64,
 }
 
 /// How a disk changes table style (see `Op::ConvertStyle`).
@@ -212,8 +238,12 @@ pub enum OpError {
     NoSpaceForFiles(u64),
     /// Not a folder name Windows accepts.
     BadFolder,
-    /// BitLocker: the sectors on the disk are encrypted, so they are never copied raw.
+    /// BitLocker on the volume Windows runs from: it can be neither locked nor read encrypted
+    /// while Windows runs, so it is never copied, moved or cloned.
     Encrypted,
+    /// A BitLocker volume moves with its disk set aside, which the disk Windows runs from
+    /// cannot be.
+    EncryptedOnSystemDisk,
     /// A saved table that cannot be read, or whose partitions do not fit the disk.
     BadTable,
     /// An image file is named by its full path on a drive letter, and ends in .vhdx.
@@ -296,8 +326,11 @@ fn protected(p: &Partition) -> Option<OpError> {
     }
 }
 
+/// BitLocker volumes are moved and copied as they are on the disk, still encrypted, while they
+/// are locked; the one Windows runs from cannot be locked, and a snapshot of it reads decrypted,
+/// so that one alone is refused.
 fn encrypted(p: &Partition) -> Option<OpError> {
-    p.volume.as_ref().is_some_and(|v| v.encrypted).then_some(OpError::Encrypted)
+    p.volume.as_ref().is_some_and(|v| v.encrypted && v.windows).then_some(OpError::Encrypted)
 }
 
 /// The rules, in one place. `None` in a field means the action is allowed.
@@ -335,6 +368,7 @@ pub fn rights(disk: &Disk, p: &Partition) -> Rights {
         moving: (if p.kind == Kind::Recovery { None } else { protected(p) })
             .or(windows)
             .or_else(|| encrypted(p))
+            .or_else(|| (disk.system() && p.volume.as_ref().is_some_and(|v| v.encrypted)).then_some(OpError::EncryptedOnSystemDisk))
             .or_else(|| {
                 // the slack a GPT disk keeps at its end (a megabyte or two) is no room to move in
                 let (lo, hi) = move_range(disk, p);
@@ -430,6 +464,67 @@ pub fn check_folder(name: &str) -> Result<(), OpError> {
 pub fn clone_need(src: &Disk) -> u64 {
     let last = src.partitions.iter().map(Partition::end).max().unwrap_or(0);
     if src.style == Style::Gpt { last + GPT_TAIL } else { last }
+}
+
+/// The partition a clone resizes to fit another disk: the volume Windows runs from, else the
+/// largest NTFS one (Windows resizes NTFS in place; a logical partition is left as it is).
+pub fn fit_partition(src: &Disk) -> Option<&Partition> {
+    let ntfs = |p: &&Partition| p.kind == Kind::Basic && !p.logical && !p.hidden && p.volume.as_ref().and_then(Volume::fs_kind) == Some(Fs::Ntfs);
+    src.partitions.iter().filter(ntfs).find(|p| p.is_windows()).or_else(|| src.partitions.iter().filter(ntfs).max_by_key(|p| p.size))
+}
+
+/// How a clone of `src` fits `dst`: None when it fits as it is (and `grow` is off: the extra
+/// space of a larger disk then stays unallocated). Otherwise the partition `fit_partition`
+/// chooses takes all the room there is; whether it may shrink that far, `apply` says.
+pub fn clone_fit(src: &Disk, dst: &Disk, grow: bool) -> Option<Fit> {
+    let p = fit_partition(src)?;
+    let last = src.partitions.iter().map(Partition::end).max()?;
+    let limit = if src.style == Style::Gpt { dst.size.saturating_sub(GPT_TAIL) } else { dst.size.min(MBR_LIMIT) };
+    let room = limit as i128 - last as i128;
+    if room >= 0 && !grow {
+        return None;
+    }
+    let delta = room.div_euclid(ALIGN as i128) * ALIGN as i128;
+    let size = p.size as i128 + delta;
+    (delta != 0 && size >= MIN_PART as i128).then_some(Fit { offset: p.offset, size: size as u64 })
+}
+
+/// The partitions a clone of `src` holds, placed as `fit` says.
+pub fn clone_layout(src: &Disk, fit: Option<Fit>) -> Result<Vec<Partition>, OpError> {
+    let Some(f) = fit else { return Ok(src.partitions.clone()) };
+    let p = src.partitions.iter().find(|p| p.offset == f.offset).ok_or(OpError::NoPartition)?;
+    if p.logical {
+        return Err(OpError::Logical);
+    }
+    if p.kind != Kind::Basic || p.volume.as_ref().and_then(Volume::fs_kind) != Some(Fs::Ntfs) {
+        return Err(OpError::ResizeFs);
+    }
+    let delta = f.size as i128 - p.size as i128;
+    if delta == 0 {
+        return Err(OpError::Nothing);
+    }
+    if delta % ALIGN as i128 != 0 {
+        return Err(OpError::NotAligned);
+    }
+    let end = p.end();
+    Ok(src
+        .partitions
+        .iter()
+        .map(|q| {
+            let mut q = q.clone();
+            if q.offset == f.offset {
+                q.size = f.size;
+                if let Some(v) = q.volume.as_mut() {
+                    let used = v.used();
+                    v.capacity = f.size;
+                    v.free = f.size.saturating_sub(used);
+                }
+            } else if q.offset >= end {
+                q.offset = (q.offset as i128 + delta) as u64;
+            }
+            q
+        })
+        .collect())
 }
 
 /// Whether, and how, a disk can change table style.
@@ -849,7 +944,7 @@ pub fn apply(disks: &mut [Disk], elsewhere: &BTreeSet<char>, op: &Op) -> Result<
             });
             d.sort();
         }
-        Op::CloneDisk { src, dst } => {
+        Op::CloneDisk { src, dst, fit } => {
             if src == dst {
                 return Err(OpError::SameDisk);
             }
@@ -873,7 +968,20 @@ pub fn apply(disks: &mut [Disk], elsewhere: &BTreeSet<char>, op: &Op) -> Result<
             if d.system() {
                 return Err(OpError::SystemDisk);
             }
-            let need = clone_need(&s);
+            let parts = clone_layout(&s, *fit)?;
+            let tail = if s.style == Style::Gpt { GPT_TAIL } else { 0 };
+            let need = parts.iter().map(Partition::end).max().unwrap_or(0) + tail;
+            if let Some(f) = fit {
+                // no smaller than its files and some room: the disk it would take, at least
+                let p = s.partitions.iter().find(|p| p.offset == f.offset).ok_or(OpError::NoPartition)?;
+                let min = estimated_min(p);
+                if f.size < min {
+                    return Err(OpError::DiskTooSmall(need + (min - f.size)));
+                }
+                if s.style == Style::Mbr && need > MBR_LIMIT {
+                    return Err(OpError::MbrTooBig);
+                }
+            }
             if d.size < need {
                 return Err(OpError::DiskTooSmall(need));
             }
@@ -881,11 +989,7 @@ pub fn apply(disks: &mut [Disk], elsewhere: &BTreeSet<char>, op: &Op) -> Result<
             d.usable_start = s.usable_start;
             d.usable_end = if s.style == Style::Gpt { d.size - GPT_TAIL } else { d.size };
             // Windows gives the copies letters of its own choosing when the disk comes back
-            d.partitions = s
-                .partitions
-                .iter()
-                .map(|p| Partition { number: 0, volume: p.volume.clone().map(|v| Volume { path: String::new(), letter: None, windows: false, ..v }), ..p.clone() })
-                .collect();
+            d.partitions = parts.into_iter().map(|p| Partition { number: 0, volume: p.volume.clone().map(|v| Volume { path: String::new(), letter: None, windows: false, ..v }), ..p }).collect();
         }
         Op::Recover { disk, offset, size, fs, letter } => {
             let d = disks.iter_mut().find(|d| d.number == *disk).ok_or(OpError::NoDisk)?;
@@ -989,8 +1093,16 @@ pub fn apply(disks: &mut [Disk], elsewhere: &BTreeSet<char>, op: &Op) -> Result<
             p.offset = *to;
             d.partitions.sort_by_key(|p| p.offset);
         }
-        Op::SaveImage { disk, part, path } => {
-            let letter = image_letter(path)?;
+        Op::SaveImage { disk, part, path, parent } => {
+            if let Some(parent) = parent {
+                // the earlier image sits beside the new one, under its own name
+                let (folder, _) = path.rsplit_once('\\').ok_or(OpError::BadImagePath)?;
+                let ok = parent.rsplit_once('\\').is_some_and(|(f, n)| f.eq_ignore_ascii_case(folder) && n.to_ascii_lowercase().ends_with(".vhdx") && !parent.eq_ignore_ascii_case(path));
+                if !ok {
+                    return Err(OpError::BadImagePath);
+                }
+            }
+            let place = image_place(path)?;
             let d = disks.iter().find(|d| d.number == *disk).ok_or(OpError::NoDisk)?;
             if d.dynamic() {
                 return Err(OpError::Dynamic);
@@ -1019,6 +1131,8 @@ pub fn apply(disks: &mut [Disk], elsewhere: &BTreeSet<char>, op: &Op) -> Result<
                     d.partitions.iter().collect()
                 }
             };
+            // a network folder's room is the server's to know; Windows says when it runs out
+            let Some(letter) = place else { return Ok(()) };
             if sources.iter().any(|p| p.letter() == Some(letter)) {
                 return Err(OpError::ImageOnSource);
             }
@@ -1035,11 +1149,16 @@ pub fn apply(disks: &mut [Disk], elsewhere: &BTreeSet<char>, op: &Op) -> Result<
             }
         }
         Op::RestoreImage { path, disk, size } => {
-            let letter = image_letter(path)?;
-            let on_disk = disks.iter().find(|d| d.partitions.iter().any(|p| p.letter() == Some(letter))).map(|d| d.number);
-            if on_disk.is_none() && !elsewhere.contains(&letter) {
-                return Err(OpError::BadImagePath);
-            }
+            let on_disk = match image_place(path)? {
+                Some(letter) => {
+                    let on = disks.iter().find(|d| d.partitions.iter().any(|p| p.letter() == Some(letter))).map(|d| d.number);
+                    if on.is_none() && !elsewhere.contains(&letter) {
+                        return Err(OpError::BadImagePath);
+                    }
+                    on
+                }
+                None => None,
+            };
             if on_disk == Some(*disk) {
                 return Err(OpError::ImageOnSource);
             }
@@ -1082,17 +1201,39 @@ pub fn erasable(disks: &[Disk], disk: u32) -> Result<(), OpError> {
 
 /// The drive letter of an image file's full path ("E:\\Backups\\disk 1.vhdx").
 pub fn image_letter(path: &str) -> Result<char, OpError> {
-    let b: Vec<char> = path.chars().collect();
-    let ok = b.len() > 8
-        && b[0].is_ascii_alphabetic()
-        && b[1] == ':'
-        && b[2] == '\\'
+    image_place(path)?.ok_or(OpError::BadImagePath)
+}
+
+/// Where an image file goes: on a drive letter (`Some`), or in a network folder
+/// (`\\server\share\...`, `None`). Either way a full path ending in .vhdx, with no way out of
+/// its folder and nothing a script would read as more than a name. Device paths (`\\.\`,
+/// `\\?\`) are not network folders.
+pub fn image_place(path: &str) -> Result<Option<char>, OpError> {
+    let plain = path.len() > 8
         && path.to_ascii_lowercase().ends_with(".vhdx")
-        && !path.contains(['/', '"', '<', '>', '|', '?', '*'])
-        && !path[2..].contains(':')
-        && !path.contains("\\\\")
-        && !path.split('\\').any(|c| c == ".." || c.ends_with(' ') || c.ends_with('.'));
-    if ok { Ok(b[0].to_ascii_uppercase()) } else { Err(OpError::BadImagePath) }
+        && !path.contains(['/', '"', '<', '>', '|', '?', '*', '\n', '\r'])
+        && !path.split('\\').any(|c| c == ".." || c == "." || c.ends_with(' ') || c.ends_with('.'));
+    if !plain {
+        return Err(OpError::BadImagePath);
+    }
+    if let Some(rest) = path.strip_prefix(r"\\") {
+        // server, share, then at least the file's name
+        let parts: Vec<&str> = rest.split('\\').collect();
+        let server_ok = |s: &str| !s.is_empty() && s.len() <= 255 && s.chars().next().is_some_and(|c| c.is_ascii_alphanumeric()) && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.' || c == '_');
+        let ok = parts.len() >= 3 && server_ok(parts[0]) && parts[1..].iter().all(|c| !c.is_empty()) && !rest.contains(':') && !parts[1].ends_with('$');
+        return if ok { Ok(None) } else { Err(OpError::BadImagePath) };
+    }
+    let b: Vec<char> = path.chars().collect();
+    let ok = b[0].is_ascii_alphabetic() && b[1] == ':' && b[2] == '\\' && !path[2..].contains(':') && !path.contains(r"\\");
+    if ok { Ok(Some(b[0].to_ascii_uppercase())) } else { Err(OpError::BadImagePath) }
+}
+
+/// The network share an image path is in (`\\server\share`), for connecting to it.
+pub fn share_root(path: &str) -> Option<String> {
+    let rest = path.strip_prefix(r"\\")?;
+    let mut it = rest.split('\\');
+    let (server, share) = (it.next()?, it.next()?);
+    Some(format!(r"\\{server}\{share}"))
 }
 
 /// A saved table, read and checked: every partition inside the disk, none overlapping another.
@@ -1476,7 +1617,7 @@ mod tests {
         let d = extended_disk(1);
         let mut blank = data_disk(2);
         blank.partitions.clear();
-        let sim = simulate(&[w.clone(), d.clone(), blank.clone()], &none(), &[Op::CloneDisk { src: 1, dst: 2 }]).unwrap();
+        let sim = simulate(&[w.clone(), d.clone(), blank.clone()], &none(), &[Op::CloneDisk { src: 1, dst: 2, fit: None }]).unwrap();
         assert_eq!(sim[2].partitions.iter().filter(|p| p.logical).count(), 2);
         // a logical partition copied to another disk; and a copy into the free space after the
         // extended partition, as a primary one
@@ -1485,7 +1626,7 @@ mod tests {
         let after = d.partitions[1].end().next_multiple_of(GIB);
         simulate(&[w.clone(), d.clone()], &none(), &[Op::Copy { at: target(&d, 0), disk: 1, offset: after, letter: None }]).unwrap();
         // a whole-disk image counts the logical partitions once, not again as the extended one
-        let op = Op::SaveImage { disk: 1, part: None, path: r"C:\Images\disk 1.vhdx".into() };
+        let op = Op::SaveImage { disk: 1, part: None, path: r"C:\Images\disk 1.vhdx".into(), parent: None };
         let used: u64 = d.partitions.iter().filter_map(|p| p.volume.as_ref()).map(Volume::used).sum();
         assert_eq!(simulate(&[w, d], &none(), &[op]).unwrap_err().1, OpError::NoSpaceForImage(used), "C: in the sample has less room than that");
     }
@@ -1527,21 +1668,85 @@ mod tests {
     }
 
     #[test]
-    fn bitlocker_volumes_are_never_copied_raw() {
-        let w = disk();
+    fn bitlocker_volumes_move_and_copy_encrypted_except_the_running_windows() {
+        let mut w = disk();
         let mut d = data_disk(1);
-        assert_eq!(rights(&d, &d.partitions[1]).moving, None);
         d.partitions[1].volume.as_mut().unwrap().encrypted = true;
         let r = rights(&d, &d.partitions[1]);
-        assert_eq!(r.moving, Some(OpError::Encrypted));
-        assert_eq!(r.copy, Some(OpError::Encrypted));
-        // what Windows does itself, inside the volume, still works
-        assert_eq!(r.resize, None);
+        assert_eq!((r.moving, r.copy, r.resize), (None, None, None));
         let e = target(&d, 1);
-        assert_eq!(simulate(std::slice::from_ref(&d), &none(), &[Op::Move { at: e, new_offset: e.offset + GIB }]).unwrap_err().1, OpError::Encrypted);
+        simulate(std::slice::from_ref(&d), &none(), &[Op::Move { at: e, new_offset: e.offset + GIB }]).unwrap();
         let mut big = data_disk(2);
         big.partitions.clear();
-        assert_eq!(simulate(&[w, d, big], &none(), &[Op::CloneDisk { src: 1, dst: 2 }]).unwrap_err().1, OpError::Encrypted);
+        simulate(&[w.clone(), d.clone(), big.clone()], &none(), &[Op::CloneDisk { src: 1, dst: 2, fit: None }]).unwrap();
+        // on the disk Windows runs from, an encrypted data volume grows and copies, but does not
+        // move: that needs its disk set aside
+        let mut data_on_w = w.clone();
+        let last = data_on_w.partitions.len() - 1;
+        data_on_w.partitions[last].volume.get_or_insert_with(|| d.partitions[1].volume.clone().unwrap()).encrypted = true;
+        let r = rights(&data_on_w, &data_on_w.partitions[last]);
+        assert_eq!((r.moving, r.copy), (Some(OpError::EncryptedOnSystemDisk), None));
+        // the Windows volume, encrypted: nothing copies it
+        w.partitions[2].volume.as_mut().unwrap().encrypted = true;
+        assert_eq!(rights(&w, &w.partitions[2]).copy, Some(OpError::Encrypted));
+        assert_eq!(rights(&w, &w.partitions[2]).resize, None);
+        assert_eq!(simulate(&[w.clone(), d, big.clone()], &none(), &[Op::CloneDisk { src: 0, dst: 2, fit: None }]).unwrap_err().1, OpError::Encrypted);
+        assert_eq!(simulate(&[w, big], &none(), &[Op::SaveImage { disk: 0, part: None, path: r"F:\x.vhdx".into(), parent: None }]).unwrap_err().1, OpError::Encrypted);
+    }
+
+    #[test]
+    fn windows_clones_onto_smaller_and_larger_disks() {
+        let w = disk();
+        let blank = |n: u32, size: u64| {
+            let mut d = data_disk(n);
+            d.size = size;
+            d.usable_end = size - MIB;
+            d.partitions.clear();
+            d
+        };
+        let c = w.partitions[2].clone();
+        // 30 GB: C: (40 GB, 20 GB of it in use) shrinks; the recovery partition after it moves along
+        let small = blank(1, 30 * GIB);
+        let f = clone_fit(&w, &small, false).expect("it must shrink to fit");
+        assert_eq!(f.offset, c.offset);
+        assert!(f.size < c.size && (c.size - f.size).is_multiple_of(MIB));
+        let sim = simulate(&[w.clone(), small.clone()], &none(), &[Op::CloneDisk { src: 0, dst: 1, fit: Some(f) }]).unwrap();
+        let copy = &sim[1].partitions;
+        assert_eq!(copy[2].size, f.size);
+        assert_eq!(copy[3].offset, w.partitions[3].offset - (c.size - f.size));
+        assert!(copy[3].end() <= small.size - GPT_TAIL);
+        assert_eq!(copy[..2], w.partitions[..2].iter().map(|p| Partition { number: 0, ..p.clone() }).collect::<Vec<_>>()[..]);
+        // without the fit it is refused, and with the files it holds C: cannot go below 21 GB
+        assert!(matches!(simulate(&[w.clone(), small], &none(), &[Op::CloneDisk { src: 0, dst: 1, fit: None }]).unwrap_err().1, OpError::DiskTooSmall(_)));
+        let tiny = blank(1, 15 * GIB);
+        let f = clone_fit(&w, &tiny, false).unwrap();
+        match simulate(&[w.clone(), tiny], &none(), &[Op::CloneDisk { src: 0, dst: 1, fit: Some(f) }]).unwrap_err().1 {
+            OpError::DiskTooSmall(n) => assert!(n > 20 * GIB, "{n}"),
+            e => panic!("{e:?}"),
+        }
+        // 200 GB: as it is unless C: is to take the room
+        let big = blank(1, 200 * GIB);
+        assert_eq!(clone_fit(&w, &big, false), None);
+        let f = clone_fit(&w, &big, true).unwrap();
+        let sim = simulate(&[w.clone(), big.clone()], &none(), &[Op::CloneDisk { src: 0, dst: 1, fit: Some(f) }]).unwrap();
+        let last = sim[1].partitions.iter().map(Partition::end).max().unwrap();
+        assert!(last <= big.size - GPT_TAIL && big.size - GPT_TAIL - last < MIB, "the recovery partition ends at the end");
+        assert!(sim[1].partitions[2].size > 150 * GIB);
+        // only NTFS, never a step off the 1 MiB grid
+        assert_eq!(clone_layout(&w, Some(Fit { offset: w.partitions[0].offset, size: GIB })).unwrap_err(), OpError::ResizeFs);
+        assert_eq!(clone_layout(&w, Some(Fit { offset: c.offset, size: c.size + 512 })).unwrap_err(), OpError::NotAligned);
+    }
+
+    #[test]
+    fn an_image_of_changes_sits_beside_the_one_it_builds_on() {
+        let w = disk();
+        let mut d = data_disk(1);
+        d.partitions[0].volume.as_mut().unwrap().free = 90 * GIB;
+        let save = |parent: &str| Op::SaveImage { disk: 0, part: None, path: r"D:\img\b.vhdx".into(), parent: Some(parent.into()) };
+        simulate(&[w.clone(), d.clone()], &none(), &[save(r"D:\img\a.vhdx")]).unwrap();
+        for bad in [r"D:\other\a.vhdx", r"D:\img\b.vhdx", r"D:\img\a.txt"] {
+            assert_eq!(simulate(&[w.clone(), d.clone()], &none(), &[save(bad)]).unwrap_err().1, OpError::BadImagePath, "{bad}");
+        }
     }
 
     #[test]
@@ -1608,14 +1813,24 @@ mod tests {
         for bad in [r"C:\b\x.vhd", r"\\server\share\x.vhdx", r"C:\..\x.vhdx", r"C:\a:b\x.vhdx", "C:/x/disk.vhdx", r"C:\a\\b.vhdx"] {
             assert_eq!(image_letter(bad), Err(OpError::BadImagePath), "{bad}");
         }
+        // network folders: a server, a share, a name; never a device path or a hidden admin share
+        assert_eq!(image_place(r"\\nas\backups\pc\disk 1.vhdx"), Ok(None));
+        assert_eq!(image_place(r"\\192.168.1.5\b\x.vhdx"), Ok(None));
+        assert_eq!(share_root(r"\\nas\backups\pc\disk 1.vhdx").as_deref(), Some(r"\\nas\backups"));
+        for bad in [r"\\.\PhysicalDrive0\x.vhdx", r"\\?\C:\x.vhdx", r"\\nas\x.vhdx", r"\\nas\\x.vhdx", r"\\nas\c$\x.vhdx", r"\\nas\b\..\x.vhdx", r"\\nas\b\a:b.vhdx", r"\\-x\b\x.vhdx"] {
+            assert_eq!(image_place(bad), Err(OpError::BadImagePath), "{bad}");
+        }
+        let to_nas = Op::SaveImage { disk: 1, part: Some(at), path: r"\\nas\backups\part.vhdx".into(), parent: None };
+        let sim = simulate(&[w.clone(), d.clone()], &none(), std::slice::from_ref(&to_nas)).unwrap();
+        assert_eq!(sim[0], w, "a network folder takes no room on these disks");
         let letter = e.letter().expect("the sample partition has a letter");
-        let on_itself = Op::SaveImage { disk: 1, part: Some(at), path: format!(r"{letter}:\img\self.vhdx") };
+        let on_itself = Op::SaveImage { disk: 1, part: Some(at), path: format!(r"{letter}:\img\self.vhdx"), parent: None };
         assert_eq!(simulate(&[w.clone(), d.clone()], &none(), &[on_itself]).unwrap_err().1, OpError::ImageOnSource);
-        let whole_on_itself = Op::SaveImage { disk: 1, part: None, path: format!(r"{letter}:\img\self.vhdx") };
+        let whole_on_itself = Op::SaveImage { disk: 1, part: None, path: format!(r"{letter}:\img\self.vhdx"), parent: None };
         assert_eq!(simulate(&[w.clone(), d.clone()], &none(), &[whole_on_itself]).unwrap_err().1, OpError::ImageOnSource);
         // onto the Windows drive: its free space goes down by what the image needs
         let c_free = w.partitions.iter().find_map(|p| p.volume.as_ref().filter(|v| v.letter == Some('C')).map(|v| v.free)).unwrap();
-        let save = Op::SaveImage { disk: 1, part: Some(at), path: r"C:\img\part.vhdx".into() };
+        let save = Op::SaveImage { disk: 1, part: Some(at), path: r"C:\img\part.vhdx".into(), parent: None };
         let sim = simulate(&[w.clone(), d.clone()], &none(), std::slice::from_ref(&save)).unwrap();
         let after = sim[0].partitions.iter().find_map(|p| p.volume.as_ref().filter(|v| v.letter == Some('C')).map(|v| v.free)).unwrap();
         assert!(after < c_free);
@@ -1629,7 +1844,7 @@ mod tests {
         }
         assert!(matches!(simulate(&[full, d.clone()], &none(), std::slice::from_ref(&save)).unwrap_err().1, OpError::NoSpaceForImage(_)));
         // a letter no disk has and Windows doesn't know
-        let nowhere = Op::SaveImage { disk: 1, part: None, path: r"Q:\img\disk.vhdx".into() };
+        let nowhere = Op::SaveImage { disk: 1, part: None, path: r"Q:\img\disk.vhdx".into(), parent: None };
         assert_eq!(simulate(&[w.clone(), d.clone()], &none(), &[nowhere]).unwrap_err().1, OpError::BadImagePath);
         // restoring: never over Windows, never onto the disk holding the file, never too small
         let back = |disk: u32, size: u64, path: &str| Op::RestoreImage { path: path.into(), disk, size };
@@ -1665,18 +1880,18 @@ mod tests {
     fn clones_need_a_large_enough_disk_that_isnt_the_system_one() {
         let w = disk();
         let d = data_disk(1);
-        let sim = simulate(&[w.clone(), d.clone()], &none(), &[Op::CloneDisk { src: 0, dst: 1 }]).unwrap();
+        let sim = simulate(&[w.clone(), d.clone()], &none(), &[Op::CloneDisk { src: 0, dst: 1, fit: None }]).unwrap();
         assert_eq!(sim[1].partitions.len(), 4);
         assert_eq!(sim[1].partitions[2].offset, w.partitions[2].offset);
         assert!(sim[1].partitions.iter().all(|p| p.letter().is_none() && !p.is_windows()));
         // the rest of the larger disk is free
         assert!(layout::free_total(&sim[1]) > 900 * GIB);
-        assert_eq!(simulate(std::slice::from_ref(&w), &none(), &[Op::CloneDisk { src: 0, dst: 0 }]).unwrap_err().1, OpError::SameDisk);
-        assert_eq!(simulate(&[d.clone(), w.clone()], &none(), &[Op::CloneDisk { src: 1, dst: 0 }]).unwrap_err().1, OpError::SystemDisk);
+        assert_eq!(simulate(std::slice::from_ref(&w), &none(), &[Op::CloneDisk { src: 0, dst: 0, fit: None }]).unwrap_err().1, OpError::SameDisk);
+        assert_eq!(simulate(&[d.clone(), w.clone()], &none(), &[Op::CloneDisk { src: 1, dst: 0, fit: None }]).unwrap_err().1, OpError::SystemDisk);
         let mut small = data_disk(1);
         small.size = 20 * GIB;
         small.partitions.clear();
-        assert_eq!(simulate(&[w.clone(), small], &none(), &[Op::CloneDisk { src: 0, dst: 1 }]).unwrap_err().1, OpError::DiskTooSmall(clone_need(&w)));
+        assert_eq!(simulate(&[w.clone(), small], &none(), &[Op::CloneDisk { src: 0, dst: 1, fit: None }]).unwrap_err().1, OpError::DiskTooSmall(clone_need(&w)));
     }
 
     #[test]
@@ -1761,7 +1976,7 @@ mod tests {
             Op::SetHidden { at: Target { disk: 1, offset: MIB, size: GIB }, hidden: false, letter: Some('K') },
             Op::Move { at: Target { disk: 1, offset: MIB, size: GIB }, new_offset: 2 * MIB },
             Op::Copy { at: Target { disk: 1, offset: MIB, size: GIB }, disk: 2, offset: MIB, letter: None },
-            Op::CloneDisk { src: 0, dst: 2 },
+            Op::CloneDisk { src: 0, dst: 2, fit: None },
             Op::Recover { disk: 1, offset: 63 * 512, size: GIB, fs: Fs::Fat32, letter: Some('R') },
             Op::Merge { keep: Target { disk: 1, offset: MIB, size: GIB }, gone: Target { disk: 1, offset: GIB + MIB, size: GIB }, folder: "E".into() },
             Op::RepairBoot,

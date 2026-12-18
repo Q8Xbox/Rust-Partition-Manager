@@ -115,6 +115,8 @@ struct Model {
     backup_note: String,
     backup_saving: bool,
     backup_ticks: u32,
+    /// A backup image open for its files (see mount.rs).
+    open_image: Option<OpenImage>,
     // a USB drive that installs Windows
     usb_iso: Option<std::path::PathBuf>,
     usb_disk: Option<u32>,
@@ -272,7 +274,9 @@ fn clone_targets(m: &Model, src: u32) -> Vec<u32> {
         .filter(|d| d.number != src)
         .filter(|d| {
             let mut sim = m.view.clone();
-            ops::apply(&mut sim, &m.elsewhere, &Op::CloneDisk { src, dst: d.number }).is_ok()
+            // a smaller disk too, when the largest partition can shrink to fit it
+            let fit = m.view_disk(src).and_then(|s| ops::clone_fit(s, d, false));
+            ops::apply(&mut sim, &m.elsewhere, &Op::CloneDisk { src, dst: d.number, fit }).is_ok()
         })
         .map(|d| d.number)
         .collect()
@@ -925,6 +929,14 @@ fn render_usb(ui: &AppWindow, m: &Model) {
 
 // ------------------------------------------------------------------ scheduled backups
 
+/// An image being opened, or open, for its files.
+struct OpenImage {
+    /// The image's file name.
+    name: String,
+    /// What the helper said; None while it opens the image.
+    state: Option<crate::mount::State>,
+}
+
 fn render_backups(ui: &AppWindow, m: &Model) {
     let rows: Vec<BackupRow> = m
         .backups
@@ -934,7 +946,8 @@ fn render_backups(ui: &AppWindow, m: &Model) {
                 crate::backup::Every::Day => lf!("كل يوم الساعة {:02}:00", "Every day at {:02}:00", j.hour),
                 crate::backup::Every::Week { day } => lf!("كل {} الساعة {:02}:00", "Every {} at {:02}:00", weekday(day), j.hour),
             };
-            let sub = format!("{when} · {} · {}", lf!("يُبقي {}", "keeps {}", j.keep), ltr(&j.folder));
+            let changes = if j.incremental { format!(" · {}", l!("التغييرات فقط", "only changes")) } else { String::new() };
+            let sub = format!("{when} · {}{changes} · {}", lf!("يُبقي {}", "keeps {}", j.keep), ltr(&j.folder));
             let (last, tone, running) = match m.backup_runs.get(&j.id) {
                 None => (l!("لم يعمل بعد.", "Not run yet.").to_string(), 0, false),
                 Some(r) if r.running => (lf!("يعمل منذ {}.", "Running since {}.", text::ago(r.at)), 0, true),
@@ -947,6 +960,19 @@ fn render_backups(ui: &AppWindow, m: &Model) {
     ui.set_backups(model(rows));
     ui.set_backup_note(m.backup_note.clone().into());
     ui.set_backup_saving(m.backup_saving);
+    let (state, text) = match &m.open_image {
+        None => (0, String::new()),
+        Some(o) => match &o.state {
+            None => (1, lf!("تُفتح {}…", "Opening {}…", ltr(&o.name))),
+            Some(s) if s.letters.is_empty() => (2, lf!("{} مفتوحة، لكن لا قسم فيها يقرأ Windows ملفاته.", "{} is open, but Windows reads the files of none of its partitions.", ltr(&o.name))),
+            Some(s) => {
+                let letters = s.letters.chars().map(|c| format!("{c}:")).collect::<Vec<_>>().join(l!("، ", ", "));
+                (2, lf!("{} مفتوحة في {}. انسخ منها ما تريد؛ لا يُحفظ فيها أي تغيير، وتُغلق مع البرنامج.", "{} is open at {}. Copy what you need; nothing changed there is kept, and it closes with the app.", ltr(&o.name), ltr(&letters)))
+            }
+        },
+    };
+    ui.set_open_image_state(state);
+    ui.set_open_image_text(text.into());
 }
 
 fn weekday(day: u8) -> &'static str {
@@ -960,6 +986,8 @@ fn reload_backups(m: &mut Model) -> bool {
     let store = crate::backup::store();
     let (jobs, runs) = (crate::backup::load_jobs(&store), crate::backup::load_runs(&store));
     let changed = jobs != m.backups || runs != m.backup_runs;
+    // what the window shows needs no notification
+    crate::backup::mark_seen(&runs);
     m.backups = jobs;
     m.backup_runs = runs;
     changed
@@ -988,6 +1016,9 @@ fn open_backup(ui: &AppWindow) {
     ui.set_bk_hour(12);
     ui.set_bk_keeps(model(crate::backup::KEEP_CHOICES.iter().map(|k| SharedString::from(lf!("{} صور", "{} images", k))).collect()));
     ui.set_bk_keep(1);
+    ui.set_bk_incremental(false);
+    ui.set_bk_user(SharedString::new());
+    ui.set_bk_password(SharedString::new());
     check_backup(ui);
     ui.set_show_backup(true);
 }
@@ -998,9 +1029,12 @@ fn backup_job(ui: &AppWindow) -> Result<crate::backup::Job, String> {
         let (what, disk, part) = m.backup_sources.get(ui.get_bk_source().max(0) as usize).cloned().ok_or_else(|| l!("لا شيء يُنسخ.", "There is nothing to back up.").to_string())?;
         let d = m.disks.iter().find(|d| d.number == disk).ok_or_else(|| l!("القرص غير موجود.", "The disk is gone.").to_string())?;
         let folder = ui.get_bk_folder().trim().trim_end_matches('\\').to_string();
+        let share = folder.starts_with(r"\\");
+        ui.set_bk_share(share);
         if folder.is_empty() {
             return Err(String::new());
         }
+        let user = if share { ui.get_bk_user().trim().to_string() } else { String::new() };
         let when = ui.get_bk_when().max(0) as u8;
         let job = crate::backup::Job {
             id: crate::backup::new_id(),
@@ -1014,12 +1048,23 @@ fn backup_job(ui: &AppWindow) -> Result<crate::backup::Job, String> {
             every: if when == 0 { crate::backup::Every::Day } else { crate::backup::Every::Week { day: when - 1 } },
             hour: ui.get_bk_hour().clamp(0, 23) as u8,
             keep: crate::backup::KEEP_CHOICES.get(ui.get_bk_keep().max(0) as usize).copied().unwrap_or(3),
+            incremental: ui.get_bk_incremental(),
+            user: user.clone(),
         };
-        if crate::backup::check(&job).is_err() {
-            return Err(l!("اكتب مسارًا كاملًا لمجلد، مثل E:\\Backups.", "Type a full folder path, such as E:\\Backups.").into());
+        if let Err(e) = crate::backup::check(&job) {
+            return Err(if e == "bad user name" {
+                l!("اسم المستخدم فيه حروف لا تُقبل.", "The user name has characters that aren't allowed.").into()
+            } else {
+                l!("اكتب مسارًا كاملًا لمجلد، مثل E:\\Backups أو \\\\server\\share.", "Type a full folder path, such as E:\\Backups or \\\\server\\share.").into()
+            });
         }
-        if !std::path::Path::new(&format!("{folder}\\")).is_dir() {
-            return Err(l!("هذا المجلد غير موجود.", "That folder doesn't exist.").into());
+        // a network folder with its own user name is reached only when the backup runs
+        if user.is_empty() && !std::path::Path::new(&format!("{folder}\\")).is_dir() {
+            return Err(if share {
+                l!("لا يمكن الوصول إلى مجلد الشبكة هذا. إن كان يطلب اسم مستخدم وكلمة مرور فاكتبهما.", "That network folder can't be reached. If it asks for a user name and password, type them.").into()
+            } else {
+                l!("هذا المجلد غير موجود.", "That folder doesn't exist.").into()
+            });
         }
         // the same checks an image saved by hand gets: not on what it copies, and room for it
         let op = crate::backup::op(&job, &m.disks, "2026-01-01 0000")?;
@@ -1042,7 +1087,7 @@ fn check_backup(ui: &AppWindow) {
 }
 
 /// Save the jobs through the elevated helper, then read them back.
-fn save_backups(ui: &AppWindow, jobs: Vec<crate::backup::Job>, close_dialog: bool) {
+fn save_backups(ui: &AppWindow, jobs: Vec<crate::backup::Job>, password: Option<(String, String)>, close_dialog: bool) {
     with(|m| {
         m.backup_saving = true;
         m.backup_note.clear();
@@ -1050,7 +1095,7 @@ fn save_backups(ui: &AppWindow, jobs: Vec<crate::backup::Job>, close_dialog: boo
     render(ui);
     let weak = ui.as_weak();
     std::thread::spawn(move || {
-        let r = crate::backup::save(&jobs);
+        let r = crate::backup::save(&jobs, password);
         let _ = slint::invoke_from_event_loop(move || {
             let Some(ui) = weak.upgrade() else { return };
             with(|m| {
@@ -1570,8 +1615,8 @@ fn open_clone(ui: &AppWindow, src: u32) {
     with(|m| m.dialog = Some(Dialog { kind: DlgKind::Clone { src, dsts }, fs_list: vec![], letters: vec![] }));
     ui.set_dlg_title(lf!("استنساخ {}", "Clone {}", title).into());
     let mut body = l!(
-        "يصير القرص الذي تختاره نسخة مطابقة من هذا القرص: نفس الأقسام في نفس الأماكن، وتُحذف كل أقسامه وملفاته الحالية. المساحة الزائدة في قرص أكبر تبقى غير مخصصة.",
-        "The disk you choose becomes an exact copy of this one: the same partitions in the same places. All of its current partitions and files are deleted. Extra space on a larger disk stays unallocated."
+        "يصير القرص الذي تختاره نسخة من هذا القرص بأقسامه وملفاته، وتُحذف كل أقسامه وملفاته الحالية. على قرص بحجم آخر يأخذ أكبر قسم حجمًا يناسبه، وتنتقل الأقسام التي بعده معه.",
+        "The disk you choose becomes a copy of this one, with its partitions and files. All of its current partitions and files are deleted. On a disk of another size, the largest partition takes a size that fits, and the partitions after it move along."
     )
     .to_string();
     if windows {
@@ -1587,6 +1632,7 @@ fn open_clone(ui: &AppWindow, src: u32) {
     ui.set_dlg_choices(model(names));
     ui.set_dlg_choice(0);
     ui.set_dlg_choice_label(l!("القرص الهدف (يُمسح كله)", "Target disk (erased completely)").into());
+    ui.set_dlg_full(true);
     validate(ui);
     if none {
         ui.set_dlg_error(l!("لا قرص آخر يتسع لهذه النسخة (ولا يُستنسخ فوق قرص Windows).", "No other disk can take this copy (and the Windows disk is never cloned over).").into());
@@ -1629,7 +1675,7 @@ fn open_save_image(ui: &AppWindow, disk: u32, part: Option<Target>) {
     };
     let title = lf!("حفظ {} في صورة", "Save {} to an image", what);
     pick_image(ui, true, title.clone(), image_name(&what), move |ui, path| {
-        let op = Op::SaveImage { disk, part, path };
+        let op = Op::SaveImage { disk, part, path, parent: None };
         with(|m| m.dialog = Some(Dialog { kind: DlgKind::Confirm(vec![op.clone()]), fs_list: vec![], letters: vec![] }));
         ui.set_dlg_title(title.into());
         ui.set_dlg_body(text::op_note(&op).into());
@@ -1853,7 +1899,11 @@ fn dialog_ops(ui: &AppWindow) -> Option<Vec<Op>> {
                 let &(disk, offset, _) = dests.get(ui.get_dlg_choice().max(0) as usize)?;
                 vec![Op::Copy { at: *at, disk, offset, letter }]
             }
-            DlgKind::Clone { src, dsts } => vec![Op::CloneDisk { src: *src, dst: *dsts.get(ui.get_dlg_choice().max(0) as usize)? }],
+            DlgKind::Clone { src, dsts } => {
+                let dst = *dsts.get(ui.get_dlg_choice().max(0) as usize)?;
+                let fit = ops::clone_fit(m.view_disk(*src)?, m.view_disk(dst)?, ui.get_dlg_full());
+                vec![Op::CloneDisk { src: *src, dst, fit }]
+            }
             DlgKind::RestoreImage { path, size, dsts } => vec![Op::RestoreImage { path: path.clone(), disk: *dsts.get(ui.get_dlg_choice().max(0) as usize)?, size: *size }],
             DlgKind::Merge { keep, gone } => vec![Op::Merge { keep: *keep, gone: *gone, folder: label }],
             DlgKind::Erase { disk, size } => vec![Op::EraseDisk { disk: *disk, size: *size, firmware: ui.get_dlg_choice() == 1 }],
@@ -1869,8 +1919,46 @@ fn apply_all(sim: &mut [Disk], elsewhere: &BTreeSet<char>, ops: &[Op]) -> Result
     Ok(())
 }
 
+/// What a clone onto the chosen disk does to sizes, under the choice; and the switch that lets
+/// the partition take a larger disk's extra space (shown only then).
+fn clone_hint(ui: &AppWindow) {
+    let Some((hint, toggle)) = with(|m| {
+        let Some(DlgKind::Clone { src, dsts }) = m.dialog.as_ref().map(|d| &d.kind) else { return None };
+        let s = m.view_disk(*src)?;
+        let d = m.view_disk(*dsts.get(ui.get_dlg_choice().max(0) as usize)?)?;
+        let Some(p) = ops::fit_partition(s) else { return Some((String::new(), String::new())) };
+        let name = text::part_name(p);
+        Some(match (ops::clone_fit(s, d, false), ops::clone_fit(s, d, true)) {
+            (Some(f), _) => (
+                lf!(
+                    "يصير {} بحجم {} في القرص الجديد (حجمه الآن {}). يصغّره Windows في هذا القرص أولًا لتُصنع النسخة، ثم يعيده إلى حجمه.",
+                    "{} becomes {} on the new disk (it's {} now). Windows first shrinks it on this disk to make the copy, then gives it its size back.",
+                    name,
+                    size(f.size),
+                    size(p.size)
+                ),
+                String::new(),
+            ),
+            (None, Some(f)) if ui.get_dlg_full() => (
+                lf!("يصير {} بحجم {} في القرص الجديد.", "{} becomes {} on the new disk.", name, size(f.size)),
+                lf!("يأخذ {} المساحة الزائدة", "Let {} take the extra space", name),
+            ),
+            (None, Some(f)) => (
+                lf!("تبقى المساحة الزائدة ({}) غير مخصصة.", "The extra space ({}) stays unallocated.", size(f.size - p.size)),
+                lf!("يأخذ {} المساحة الزائدة", "Let {} take the extra space", name),
+            ),
+            (None, None) => (String::new(), String::new()),
+        })
+    }) else {
+        return;
+    };
+    ui.set_dlg_hint(hint.into());
+    ui.set_dlg_toggle_label(toggle.into());
+}
+
 /// Check the dialog's operations against the plan so far; the button stays off until they fit.
 fn validate(ui: &AppWindow) {
+    clone_hint(ui);
     let Some(ops) = dialog_ops(ui) else { return };
     let r = with(|m| {
         let mut sim = m.view.clone();
@@ -2527,6 +2615,14 @@ fn tick(ui: &AppWindow) {
                 }
                 changed = true;
             }
+        if let Some(o) = m.open_image.as_mut().filter(|o| o.state.is_none())
+            && let Some(s) = crate::mount::read(&crate::mount::state_path()) {
+                if let Some(c) = s.letters.chars().next() {
+                    rpm_win::system::show_in_explorer(std::path::Path::new(&format!("{c}:\\")));
+                }
+                o.state = Some(s);
+                changed = true;
+            }
         if m.page == "tools" {
             m.backup_ticks += 1;
             if m.backup_ticks % 4 == 0 && reload_backups(m) {
@@ -2757,6 +2853,7 @@ fn build() -> Option<AppWindow> {
             backup_note: String::new(),
             backup_saving: false,
             backup_ticks: 0,
+            open_image: None,
             usb_iso: None,
             usb_disk: None,
             usb_armed: false,
@@ -2940,15 +3037,16 @@ fn build() -> Option<AppWindow> {
     ui.on_backup_save(move || {
         let Some(ui) = w.upgrade() else { return };
         let Ok(job) = backup_job(&ui) else { return };
+        let password = (!job.user.is_empty()).then(|| (job.id.clone(), ui.get_bk_password().to_string()));
         let mut jobs = with(|m| m.backups.clone());
         jobs.push(job);
-        save_backups(&ui, jobs, true);
+        save_backups(&ui, jobs, password, true);
     });
     let w = ui.as_weak();
     ui.on_backup_remove(move |id| {
         let Some(ui) = w.upgrade() else { return };
         let jobs: Vec<_> = with(|m| m.backups.iter().filter(|j| j.id != id.as_str()).cloned().collect());
-        save_backups(&ui, jobs, false);
+        save_backups(&ui, jobs, None, false);
     });
     let w = ui.as_weak();
     ui.on_backup_run(move |id| {
@@ -2961,6 +3059,46 @@ fn build() -> Option<AppWindow> {
         });
         render(&ui);
     });
+    let w = ui.as_weak();
+    ui.on_backup_open(move |id| {
+        let Some(job) = with(|m| m.backups.iter().find(|j| j.id == id.as_str()).cloned()) else { return };
+        let weak = w.clone();
+        let title = l!("اختر صورة لفتح ملفاتها", "Choose an image to open its files").to_string();
+        std::thread::spawn(move || {
+            let Some(path) = rpm_win::system::pick_image_in(&title, std::path::Path::new(&format!("{}\\", job.folder.trim_end_matches('\\')))) else { return };
+            let image = path.display().to_string();
+            let name = text::file_name(&image).to_string();
+            let _ = slint::invoke_from_event_loop({
+                let weak = weak.clone();
+                move || {
+                    with(|m| m.open_image = Some(OpenImage { name, state: None }));
+                    if let Some(ui) = weak.upgrade() {
+                        render(&ui);
+                    }
+                }
+            });
+            // until it is closed
+            let r = crate::mount::open(&image, Some(&job.id));
+            let _ = slint::invoke_from_event_loop(move || {
+                with(|m| {
+                    let failed = m.open_image.as_ref().and_then(|o| o.state.as_ref()).map(|s| s.error.clone()).filter(|e| !e.is_empty());
+                    m.open_image = None;
+                    if let Some(e) = r.err().or(failed) {
+                        m.backup_note = lf!("لم تُفتح الصورة: {}", "The image wasn't opened: {}", fsi(&e));
+                    }
+                });
+                if let Some(ui) = weak.upgrade() {
+                    render(&ui);
+                }
+            });
+        });
+    });
+    ui.on_open_image_show(move || {
+        if let Some(c) = with(|m| m.open_image.as_ref().and_then(|o| o.state.as_ref()).and_then(|s| s.letters.chars().next())) {
+            rpm_win::system::show_in_explorer(std::path::Path::new(&format!("{c}:\\")));
+        }
+    });
+    ui.on_open_image_close(crate::mount::close);
     let w = ui.as_weak();
     ui.on_disk_action(move |a, n| {
         let Some(ui) = w.upgrade() else { return };
@@ -3326,9 +3464,13 @@ fn build() -> Option<AppWindow> {
     Some(ui)
 }
 
-pub fn run() -> ExitCode {
+/// The window, on `page` ("tools" from a backup's notification) or the disks.
+pub fn run(page: Option<&str>) -> ExitCode {
     update::tidy();
     let Some(ui) = build() else { return ExitCode::FAILURE };
+    if let Some(p) = page {
+        with(|m| m.page = p.to_string());
+    }
     if ui.show().is_err() {
         return ExitCode::FAILURE;
     }

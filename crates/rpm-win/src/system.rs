@@ -164,15 +164,20 @@ pub fn attach_console() {
 /// Blocking: call it from a thread of its own (it sets that thread up for COM). The dialog
 /// belongs to the window in front, so it stays on top of it.
 pub fn pick_image(save: bool, title: &str, suggested: &str) -> Option<std::path::PathBuf> {
-    pick_file(save, title, suggested, "VHDX", "vhdx")
+    pick_file(save, title, suggested, "VHDX", "vhdx", None)
+}
+
+/// An image to open, starting in `folder`. Blocking, as `pick_image`.
+pub fn pick_image_in(title: &str, folder: &Path) -> Option<std::path::PathBuf> {
+    pick_file(false, title, "", "VHDX", "vhdx", Some(folder))
 }
 
 /// Windows' own file dialog for an ISO file to open. Blocking, as `pick_image`.
 pub fn pick_iso(title: &str) -> Option<std::path::PathBuf> {
-    pick_file(false, title, "", "ISO", "iso")
+    pick_file(false, title, "", "ISO", "iso", None)
 }
 
-fn pick_file(save: bool, title: &str, suggested: &str, kind: &str, ext: &str) -> Option<std::path::PathBuf> {
+fn pick_file(save: bool, title: &str, suggested: &str, kind: &str, ext: &str, folder: Option<&Path>) -> Option<std::path::PathBuf> {
     use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree};
     use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
     use windows::Win32::UI::Shell::*;
@@ -191,6 +196,9 @@ fn pick_file(save: bool, title: &str, suggested: &str, kind: &str, ext: &str) ->
         dlg.SetTitle(&HSTRING::from(title)).ok()?;
         if save && !suggested.is_empty() {
             dlg.SetFileName(&HSTRING::from(suggested)).ok()?;
+        }
+        if let Some(item) = folder.and_then(|f| SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(f.as_os_str()), None).ok()) {
+            let _ = dlg.SetFolder(&item);
         }
         let must = if save { FOS_NOREADONLYRETURN } else { FOS_FILEMUSTEXIST };
         dlg.SetOptions(dlg.GetOptions().ok()? | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | must).ok()?;
@@ -311,6 +319,40 @@ pub fn high_contrast() -> Option<[u32; 8]> {
     Some([COLOR_WINDOW, COLOR_WINDOWTEXT, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_GRAYTEXT, COLOR_HOTLIGHT, COLOR_BTNFACE, COLOR_BTNTEXT].map(rgb))
 }
 
+/// Encrypt with Windows' DPAPI: for this user only, or (`machine`) for any account on this PC,
+/// which the file it is kept in must then keep private.
+pub fn protect(data: &[u8], machine: bool) -> Result<Vec<u8>, String> {
+    use windows::Win32::Security::Cryptography::*;
+    let input = CRYPT_INTEGER_BLOB { cbData: data.len() as u32, pbData: data.as_ptr() as *mut u8 };
+    let flags = CRYPTPROTECT_UI_FORBIDDEN | if machine { CRYPTPROTECT_LOCAL_MACHINE } else { 0 };
+    let mut out = CRYPT_INTEGER_BLOB::default();
+    unsafe {
+        CryptProtectData(&input, w!("Rust Partition Manager"), None, None, None, flags, &mut out).map_err(|e| e.message())?;
+        Ok(take_blob(out))
+    }
+}
+
+/// Decrypt what `protect` made (on this PC; by this user, unless it was for the machine).
+pub fn unprotect(data: &[u8]) -> Result<Vec<u8>, String> {
+    use windows::Win32::Security::Cryptography::*;
+    let input = CRYPT_INTEGER_BLOB { cbData: data.len() as u32, pbData: data.as_ptr() as *mut u8 };
+    let mut out = CRYPT_INTEGER_BLOB::default();
+    unsafe {
+        CryptUnprotectData(&input, None, None, None, None, CRYPTPROTECT_UI_FORBIDDEN, &mut out).map_err(|e| e.message())?;
+        Ok(take_blob(out))
+    }
+}
+
+unsafe fn take_blob(b: windows::Win32::Security::Cryptography::CRYPT_INTEGER_BLOB) -> Vec<u8> {
+    unsafe {
+        let v = std::slice::from_raw_parts(b.pbData, b.cbData as usize).to_vec();
+        // the plain text is cleared before its memory goes back
+        std::ptr::write_bytes(b.pbData, 0, b.cbData as usize);
+        let _ = windows::Win32::Foundation::LocalFree(Some(windows::Win32::Foundation::HLOCAL(b.pbData as _)));
+        v
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -323,5 +365,15 @@ mod tests {
     #[test]
     fn only_https_is_opened() {
         assert!(open_url("file:///C:/Windows").is_err());
+    }
+
+    #[test]
+    fn protected_text_reads_back_only_through_dpapi() {
+        for machine in [false, true] {
+            let blob = protect(b"secret 123", machine).unwrap();
+            assert!(!blob.windows(6).any(|w| w == b"secret"));
+            assert_eq!(unprotect(&blob).unwrap(), b"secret 123");
+        }
+        assert!(unprotect(b"not a blob").is_err());
     }
 }

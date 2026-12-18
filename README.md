@@ -56,12 +56,13 @@ away. Light and dark themes follow the system.
 - Change the drive letter or label, hide and show
 - **Move** a partition along its disk, **copy** it to unallocated space on any disk, **merge** two neighbouring partitions. Logical partitions inside an MBR extended partition move, copy and come back too, and their chain of tables is rewritten for them
 - Every copy is **read back and compared** before it counts as done
+- **BitLocker** data volumes move, grow, shrink and copy: protection is suspended for the change and turned back on after it, and a copy stays encrypted with the same password or recovery key
 - **SSD alignment check:** a partition that does not start on a 4 KiB boundary is marked *Not aligned*, and one click moves it onto one
 - Check and repair (`Repair-Volume`), convert FAT32 to NTFS without data loss, wipe free space
 
 ### Disks
 - Initialize an empty disk
-- **Clone** a whole disk onto another
+- **Clone** a whole disk onto another, **even a smaller or larger one**: the largest partition (Windows' own, when it is there) is resized to fit, the partitions after it move with it, and a copy of the Windows disk keeps its identity and its recovery environment, so it starts like the original. Moving Windows to a smaller SSD takes one step
 - Convert between **MBR and GPT without erasing files** (the system disk through Windows' `mbr2gpt`)
 - **Find and bring back deleted partitions**: quick or deep search for NTFS, exFAT and FAT32 boot sectors in unallocated space
 - Repair the Windows boot files (`bcdboot`)
@@ -80,6 +81,15 @@ away. Light and dark themes follow the system.
   the hour you choose, keeping the last 2 to 10 images. They run as a Windows scheduled task
   without anyone signed in, and their settings live in `Program Files`, where only an
   administrator can change them
+  - **Only the changes:** after a full image, the next six runs save only what changed (a
+    differencing VHDX over the image before it), then a full image starts again. Old images go
+    a whole row at a time, so none loses the image it builds on
+  - **Network folders:** images can go to `\\server\share`, with a user name and password for the
+    NAS. The password is encrypted for this PC (DPAPI), in a file only SYSTEM and administrators
+    can read
+  - **A notification when a run fails**, shown to whoever is signed in (and at the next sign-in)
+  - **Open files** in any backup image to copy single files out, without restoring it: the image
+    opens read-only through a temporary file, so the backup itself is never written
 
 ### Insight
 - Disk health as Windows reports it: status, temperature, wear, power-on hours, errors
@@ -110,14 +120,16 @@ away. Light and dark themes follow the system.
 | **Copies are verified** | Every piece written by a move, copy or clone is read back and compared with a checksum of the original before the operation counts as done. |
 | **Moves survive a power cut** | A move keeps a progress journal, saved only at points from which copying again is safe, and the partition carries a type Windows leaves alone until the move ends. After a power cut or an error the app offers to finish the move from where it stopped. |
 | **Tables saved first** | Before any change, the partition table of every disk the plan touches is saved; one click puts it back. |
-| **BitLocker** | Encrypted volumes are recognised (without administrator rights, and again from the boot sector at apply time) and are never moved, copied or cloned sector by sector. |
+| **BitLocker** | Encrypted volumes are recognised without administrator rights, and again from the boot sector at apply time. A data volume moves with its protection suspended and its disk set offline, so BitLocker cannot write over the bytes being moved, and protection is turned back on when it ends. Copies and images are the encrypted bytes, never decrypted. The running Windows volume, encrypted, is never copied, and an encrypted volume on the Windows disk is resized but not moved. |
 
 > **Tested on real disks:** `tools/test-vhdx.ps1` attaches two VHDX files as disks and runs the
 > app's own code on them (create, move, a move cut part-way and finished, a table restored after
 > a delete, copy, clone, images saved and restored, GPT/MBR conversion, a lost partition
-> recovered, a misaligned partition aligned, logical partitions moved, a disk erased), checking
-> every file byte by byte after each step. It asks once for administrator
-> permission and touches no other disk. Keep backups of important data all the same.
+> recovered, a misaligned partition aligned, logical partitions moved, a disk erased, clones onto
+> smaller and larger disks, a BitLocker volume moved, grown and copied, images of changes, files
+> taken from an image, images on a network share), checking every file byte by byte after each
+> step. It asks once for administrator permission and touches no other disk. Keep backups of
+> important data all the same.
 
 ### Not supported, by design
 - Moving the running Windows partition (it needs Windows stopped, e.g. WinPE)
@@ -252,10 +264,11 @@ The bundled IBM Plex Sans Arabic fonts are licensed under the SIL Open Font Lice
   - إنشاء الأقسام وحذفها وتنسيقها وتغيير حجمها وتقسيمها.
   - نقلها ونسخها ودمجها، ومنها الأقسام المنطقية داخل القسم الممتد في MBR.
   - كل نسخة تُقرأ بعد كتابتها وتُقارَن بالأصل قبل أن تُعد منتهية.
+  - أقسام البيانات المشفّرة بـ BitLocker تُنقل ويُغيَّر حجمها وتُنسخ: تُوقَف الحماية مؤقتًا ثم تعود، وتبقى النسخة مشفّرة بكلمة المرور نفسها.
   - فحص محاذاة أقراص SSD: القسم الذي لا يبدأ على حد 4 كيلوبايت يُعلَّم «غير محاذى»، ويُنقل إلى موضع صحيح بنقرة.
   - تغيير الحرف والاسم، والإخفاء والإظهار.
 - **الأقراص:**
-  - استنساخ قرص كامل.
+  - استنساخ قرص كامل، ولو إلى قرص أصغر أو أكبر: يُصغَّر أكبر قسم (قسم Windows إن وُجد) أو يُكبَّر ليناسب القرص الجديد، وتنتقل الأقسام التي بعده معه، وتقلع نسخة قرص Windows كالأصل. نقل Windows إلى SSD أصغر خطوة واحدة.
   - التحويل بين MBR و GPT دون مسح الملفات.
   - البحث عن الأقسام المحذوفة واستعادتها.
   - إصلاح ملفات الإقلاع.
@@ -266,6 +279,10 @@ The bundled IBM Plex Sans Arabic fonts are licensed under the SIL Open Font Lice
   - حفظ جدول الأقسام تلقائيًا قبل كل تطبيق، مع زر «استعادة الجدول» في السجل.
   - سجل تفصيلي لكل عملية تطبيق (الأوامر والأوقات والأخطاء) يُرفق عند طلب الدعم.
   - نسخ احتياطي مجدول إلى صور VHDX يوميًا أو أسبوعيًا، مع الاحتفاظ بآخر عدد تختاره من النسخ.
+  - نسخ تزايدي: بعد صورة كاملة تحفظ التشغيلات التالية التغييرات فقط.
+  - الحفظ في مجلد شبكة (NAS) باسم مستخدم وكلمة مرور تُحفظ مشفّرة على الجهاز.
+  - إشعار عند فشل نسخة مجدولة.
+  - فتح ملفات أي صورة لنسخ ملف واحد منها دون استعادتها، ودون أن تتغير الصورة.
 - **الفحص والمعلومات:**
   - صحة الأقراص، وتحليل المساحة، وفحص سطح القرص.
   - تنبيهات صحة الأقراص عند التشغيل: مشكلة يبلغ عنها القرص، أو حرارة عالية، أو اهتراء، أو أخطاء قراءة وكتابة جديدة.
@@ -274,7 +291,7 @@ The bundled IBM Plex Sans Arabic fonts are licensed under the SIL Open Font Lice
   - كل تغيير يدخل خطة تُراجع وتُحاكى قبل التنفيذ، ويُعاد التحقق منها لحظة التطبيق.
   - إذن المسؤول يُطلب مرة واحدة عند التطبيق فقط.
   - النقل يكمل من حيث توقف بعد انقطاع الكهرباء، بسجل تقدّم يُحفظ على القرص.
-  - أقسام BitLocker المشفّرة لا تُنسخ ولا تُنقل قطاعًا قطاعًا.
+  - قسم BitLocker يُنقل والقرص موقوف عن Windows، فلا يكتب BitLocker فوق ما يُنقل، وتعود الحماية بعده. قسم Windows المشفّر لا يُنسخ.
   - لا يُثبَّت أي برنامج تشغيل نواة.
 - **سهولة الوصول:**
   - كل عنصر يُبلغ بمفتاح Tab ويعمل بـ Enter أو المسافة، مع إطار يبيّن موضع التركيز. داخل النوافذ الحوارية يبقى التنقل فيها.

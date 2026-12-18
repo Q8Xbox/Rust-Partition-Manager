@@ -172,7 +172,10 @@ pub fn op_title(disks: &[Disk], op: &Op) -> String {
             }
             t
         }
-        Op::CloneDisk { src, dst } => lf!("استنساخ القرص {} إلى القرص {}", "Clone disk {} onto disk {}", src, dst),
+        Op::CloneDisk { src, dst, fit: None } => lf!("استنساخ القرص {} إلى القرص {}", "Clone disk {} onto disk {}", src, dst),
+        Op::CloneDisk { src, dst, fit: Some(f) } => {
+            lf!("استنساخ القرص {} إلى القرص {}، مع {} بحجم {}", "Clone disk {} onto disk {}, with {} at {}", src, dst, name(*src, f.offset), size(f.size))
+        }
         Op::Recover { size: s, fs, letter, .. } => {
             let mut t = lf!("استعادة قسم مفقود {} بنظام {}", "Recover a lost {} {} partition", size(*s), ltr(fs.ps_name()));
             if let Some(l) = letter {
@@ -184,7 +187,7 @@ pub fn op_title(disks: &[Disk], op: &Op) -> String {
         Op::RepairBoot => l!("إصلاح ملفات إقلاع Windows", "Repair Windows' boot files").into(),
         Op::RestoreTable { disk, .. } => lf!("استعادة جدول أقسام القرص {}", "Restore the partition table of disk {}", disk),
         Op::ResumeMove { disk, size: s, .. } => lf!("إكمال نقل قسم {} على القرص {}", "Finish moving the {} partition on disk {}", size(*s), disk),
-        Op::SaveImage { disk, part: None, path } => lf!("حفظ القرص {} في الصورة {}", "Save disk {} to the image {}", disk, ltr(file_name(path))),
+        Op::SaveImage { disk, part: None, path, .. } => lf!("حفظ القرص {} في الصورة {}", "Save disk {} to the image {}", disk, ltr(file_name(path))),
         Op::SaveImage { part: Some(at), path, .. } => lf!("حفظ {} في الصورة {}", "Save {} to the image {}", name(at.disk, at.offset), ltr(file_name(path))),
         Op::RestoreImage { path, disk, .. } => lf!("استعادة الصورة {} على القرص {}", "Restore the image {} onto disk {}", ltr(file_name(path)), disk),
         Op::EraseDisk { disk, firmware: true, .. } => lf!("مسح القرص {} نهائيًا بالمسح الآمن للقرص نفسه", "Erase disk {} for good with the disk's own secure erase", disk),
@@ -335,16 +338,27 @@ pub fn op_error(e: &OpError) -> String {
             "The drive hasn't enough free space for the image: it needs about {}.",
             size(*n)
         ),
+        OpError::EncryptedOnSystemDisk => l!(
+            "هذا القسم مشفّر بـ BitLocker وعلى القرص الذي يعمل منه Windows. لا يُنقل القسم المشفّر إلا والقرص موقوف عن Windows، وهذا القرص لا يمكن إيقافه. يمكن تغيير حجمه بدل نقله.",
+            "This volume is encrypted with BitLocker and is on the disk Windows runs from. An encrypted volume moves only while Windows sets its disk aside, which this disk can't be. It can be resized instead."
+        )
+        .into(),
         OpError::Encrypted => l!(
-            "هذا القسم مشفّر بـ BitLocker، فلا تُنسخ قطاعاته كما هي. أوقف BitLocker له أولًا (لوحة التحكم، تشفير محرك BitLocker)، ثم أعد المحاولة.",
-            "This partition is encrypted with BitLocker, so its sectors aren't copied as they are. Turn BitLocker off for it first (Control Panel, BitLocker Drive Encryption), then try again."
+            "يعمل Windows من هذا القسم المشفّر بـ BitLocker، فلا يمكن قفله ولا قراءة قطاعاته المشفّرة أثناء عمله. أوقف BitLocker له أولًا (لوحة التحكم، تشفير محرك BitLocker)، ثم أعد المحاولة.",
+            "Windows runs from this BitLocker-encrypted volume, so it can't be locked, or read as it is encrypted, while Windows runs. Turn BitLocker off for it first (Control Panel, BitLocker Drive Encryption), then try again."
         )
         .into(),
     }
 }
 
 /// What a completed operation reported (see rpm-core's scripts), in words; empty when nothing.
+/// The engine may report several things at once, separated by spaces.
 pub fn op_result(op: &Op, note: &str) -> String {
+    let parts: Vec<String> = note.split_whitespace().map(|n| one_result(op, n)).filter(|t| !t.is_empty()).collect();
+    if parts.is_empty() { one_result(op, note) } else { parts.join(" ") }
+}
+
+fn one_result(op: &Op, note: &str) -> String {
     match (op, note) {
         (Op::Check { .. }, "clean") => l!("لا أخطاء في نظام الملفات.", "No file system errors.").into(),
         (Op::Check { .. }, "fixed") => l!("وُجدت أخطاء وأُصلحت.", "Errors were found and repaired.").into(),
@@ -362,6 +376,21 @@ pub fn op_result(op: &Op, note: &str) -> String {
         (Op::CloneDisk { .. }, "clone-boot") => l!(
             "النسخة تحمل هوية القرص الأصلي فيبقيها Windows غير متصلة ما دام القرصان موصولين. للإقلاع منها افصل القرص القديم في المرة الأولى.",
             "The copy carries the original disk's identity, so Windows keeps it offline while both are connected. To start from it, disconnect the old disk the first time."
+        )
+        .into(),
+        (Op::CloneDisk { .. }, "winre") => l!(
+            "صُنعت النسخة، لكن Windows لم يُعد تسجيل بيئة الاسترداد على هذا القرص. شغّل «reagentc /enable» بصلاحية المسؤول.",
+            "The copy is made, but Windows didn't register its recovery tools on this disk again. Run “reagentc /enable” as administrator."
+        )
+        .into(),
+        (Op::CloneDisk { .. }, "fit-source-smaller") => l!(
+            "صُنعت النسخة، لكن القسم الذي صغُر لأجلها في القرص الأصلي لم يعد إلى حجمه: ملفاته كلها فيه، والمساحة بعده غير مخصصة. كبّره من «تغيير الحجم».",
+            "The copy is made, but the partition shrunk for it on the original disk didn't grow back to its size: its files are all there, and the space after it is unallocated. Extend it with Resize."
+        )
+        .into(),
+        (Op::Move { .. } | Op::ResumeMove { .. }, "bitlocker-suspended") => l!(
+            "نُقل القسم، لكن حماية BitLocker له ما زالت معلّقة. استأنفها من لوحة التحكم، تشفير محرك BitLocker.",
+            "The partition moved, but its BitLocker protection is still suspended. Resume it in Control Panel, BitLocker Drive Encryption."
         )
         .into(),
         (Op::Move { .. }, "winre") => l!(
