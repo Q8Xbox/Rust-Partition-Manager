@@ -270,6 +270,30 @@ if ("$($p.DriveLetter)" -ne '{l}') {{
     wrap(&body)
 }
 
+/// Give the partitions of `disk` back the drive letters they had (by offset), after a table was
+/// put back. A letter now used elsewhere is left alone, and so is a partition that has none to
+/// take; each letter not given back is printed as `KEPT <letter>`.
+pub fn give_letters(disk: u32, letters: &[(u64, char)]) -> String {
+    let mut body = format!("Update-Disk -Number {disk}\n$used = @(Get-PSDrive -PSProvider FileSystem | ForEach-Object {{ $_.Name.ToUpper() }})\n");
+    for &(offset, l) in letters {
+        let Some(l) = letter_arg(Some(l)) else { continue };
+        body.push_str(&format!(
+            r#"$p = Get-Partition -DiskNumber {disk} | Where-Object {{ $_.Offset -eq {offset} }}
+if ($p -and "$($p.DriveLetter)" -ne '{l}') {{
+    if ($used -contains '{l}') {{ Write-Output 'KEPT {l}' }} else {{
+        try {{
+            foreach ($ap in @($p.AccessPaths)) {{ if ($ap -match '^[A-Za-z]:\\$') {{ Remove-PartitionAccessPath -DiskNumber {disk} -PartitionNumber $p.PartitionNumber -AccessPath $ap }} }}
+            Set-Partition -DiskNumber {disk} -PartitionNumber $p.PartitionNumber -NewDriveLetter {l}
+            $used += '{l}'
+        }} catch {{ Write-Output 'KEPT {l}' }}
+    }}
+}}
+"#
+        ));
+    }
+    wrap(&body)
+}
+
 /// Windows' recovery environment is registered by where its partition is: unregister it before
 /// that partition moves (Windows keeps a copy on C:), and register it again after.
 pub fn winre(enable: bool) -> String {
@@ -450,6 +474,15 @@ mod tests {
     fn fat32_is_offered_only_when_it_fits() {
         assert_eq!(offered_fs(8 * GIB), vec![Fs::Ntfs, Fs::ExFat, Fs::Fat32]);
         assert_eq!(offered_fs(64 * GIB), vec![Fs::Ntfs, Fs::ExFat]);
+    }
+
+    #[test]
+    fn letters_go_back_only_if_free() {
+        let s = give_letters(3, &[(1 << 20, 'Y'), (2 << 20, '1')]);
+        assert!(s.contains("$_.Offset -eq 1048576") && s.contains("-NewDriveLetter Y"));
+        assert!(s.contains("$used -contains 'Y'") && s.contains("KEPT Y"));
+        // not a drive letter: skipped
+        assert!(!s.contains("-eq 2097152"));
     }
 
     #[test]

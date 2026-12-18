@@ -241,12 +241,15 @@ fn vhdx_end_to_end() {
 
     // 4. a deleted partition comes back from the table saved before the delete
     let p = data_part(a.disk);
+    let had = p.letter().expect("the data partition has a letter");
     let o = run(&[Op::Delete { at: target(&p, a.disk) }]);
     assert!(disk(a.disk).partitions.iter().all(|q| q.kind != Kind::Basic), "deleted");
     let saved = crate::tables::load_in(&data(), &o.tables[0]).expect("the table saved before the delete");
     assert_eq!(saved.table.partitions, disk(a.disk).partitions.len() + 1);
+    assert!(saved.table.letters.contains(&(p.offset, had)), "the saved table keeps the letter: {:?}", saved.table.letters);
     run(&[crate::tables::restore_op(&saved)]);
-    check(mounted(a.disk), "table restored after a delete");
+    assert_eq!(mounted(a.disk), had, "the partition has its letter back");
+    check(had, "table restored after a delete, with its letter");
 
     // 5. a copy onto another disk
     let p = data_part(a.disk);

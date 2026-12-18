@@ -22,6 +22,20 @@ export global Theme {
     in-out property <color> accent-light: #005fb8;
     in-out property <color> accent-dark: #60cdff;
     in-out property <string> icon-font: "Segoe Fluent Icons";
+    // Windows high contrast: on, and its colours (set from Rust, checked while the app runs).
+    // Every colour below then comes from these, so the user's chosen theme is what they see.
+    in-out property <bool> hc: false;
+    // A narrow window (200% scaling on a 1920×1080 screen, or a window made small): the menu
+    // shows icons only and the margins shrink. Set by AppWindow from its width.
+    in-out property <bool> compact: false;
+    in-out property <color> hc-window: #000000;
+    in-out property <color> hc-text: #ffffff;
+    in-out property <color> hc-highlight: #1aebff;
+    in-out property <color> hc-highlight-text: #000000;
+    in-out property <color> hc-gray: #3ff23f;
+    in-out property <color> hc-link: #ffff00;
+    in-out property <color> hc-button: #000000;
+    in-out property <color> hc-button-text: #ffffff;
 
     out property <bool> dark: Palette.color-scheme == ColorScheme.dark;
     out property <bool> rtl: !L.en;
@@ -29,51 +43,51 @@ export global Theme {
     out property <TextHorizontalAlignment> end: rtl ? TextHorizontalAlignment.left : TextHorizontalAlignment.right;
 
     // Surfaces, back to front
-    out property <color> canvas: dark ? #202020 : #f3f3f3;
-    out property <color> layer: dark ? #272727 : #f9f9f9;
-    out property <color> card: dark ? #2d2d2d : #ffffff;
-    out property <color> card-hover: dark ? #323232 : #f7f7f7;
-    out property <color> card-stroke: dark ? #1e1e1e : #e5e5e5;
-    out property <color> subtle: dark ? #ffffff0f : #0000000a;
-    out property <color> subtle-strong: dark ? #ffffff17 : #00000012;
-    out property <color> control: dark ? #ffffff0f : #ffffffb3;
-    out property <color> control-hover: dark ? #ffffff15 : #f9f9f980;
-    out property <color> control-stroke: dark ? #ffffff14 : #0000001a;
-    out property <color> strong-stroke: dark ? #ffffff8b : #00000072;
-    out property <color> track: dark ? #ffffff24 : #0000001a;
+    out property <color> canvas: hc ? hc-window : dark ? #202020 : #f3f3f3;
+    out property <color> layer: hc ? hc-window : dark ? #272727 : #f9f9f9;
+    out property <color> card: hc ? hc-window : dark ? #2d2d2d : #ffffff;
+    out property <color> card-hover: hc ? hc-window : dark ? #323232 : #f7f7f7;
+    out property <color> card-stroke: hc ? hc-text : dark ? #1e1e1e : #e5e5e5;
+    out property <color> subtle: hc ? transparent : dark ? #ffffff0f : #0000000a;
+    out property <color> subtle-strong: hc ? hc-window : dark ? #ffffff17 : #00000012;
+    out property <color> control: hc ? hc-button : dark ? #ffffff0f : #ffffffb3;
+    out property <color> control-hover: hc ? hc-button : dark ? #ffffff15 : #f9f9f980;
+    out property <color> control-stroke: hc ? hc-button-text : dark ? #ffffff14 : #0000001a;
+    out property <color> strong-stroke: hc ? hc-text : dark ? #ffffff8b : #00000072;
+    out property <color> track: hc ? hc-gray : dark ? #ffffff24 : #0000001a;
 
     // Text
-    out property <color> ink: dark ? #ffffff : #1a1a1a;
-    out property <color> muted: dark ? #cfcfcf : #5d5d5d;
-    out property <color> faint: dark ? #9d9d9d : #8b8b8b;
+    out property <color> ink: hc ? hc-text : dark ? #ffffff : #1a1a1a;
+    out property <color> muted: hc ? hc-text : dark ? #cfcfcf : #5d5d5d;
+    out property <color> faint: hc ? hc-gray : dark ? #9d9d9d : #8b8b8b;
 
     // Meaning (each colour means one thing only)
-    out property <color> accent: dark ? accent-dark : accent-light;          // data / applied
-    out property <color> on-accent: dark ? #000000 : #ffffff;
-    out property <color> accent-wash: dark ? accent-dark.with-alpha(0.14) : accent-light.with-alpha(0.09);
-    out property <color> staged: dark ? #f7b32b : #9d5d00;                    // waiting to be applied
-    out property <color> on-staged: dark ? #000000 : #ffffff;
-    out property <color> staged-wash: dark ? #3b3019 : #fff4ce;
-    out property <color> success: dark ? #6ccb5f : #0f7b0f;
-    out property <color> success-wash: dark ? #393d1b : #dff6dd;
-    out property <color> danger: dark ? #ff99a4 : #c42b1c;                    // error / erases data
-    out property <color> danger-wash: dark ? #442726 : #fde7e9;
-    out property <color> scrim: dark ? #0000008c : #0000004d;
-    out property <color> shadow: dark ? #00000099 : #00000029;
+    out property <color> accent: hc ? hc-highlight : dark ? accent-dark : accent-light;          // data / applied
+    out property <color> on-accent: hc ? hc-highlight-text : dark ? #000000 : #ffffff;
+    out property <color> accent-wash: hc ? hc-window : dark ? accent-dark.with-alpha(0.14) : accent-light.with-alpha(0.09);
+    out property <color> staged: hc ? hc-link : dark ? #f7b32b : #9d5d00;                    // waiting to be applied
+    out property <color> on-staged: hc ? hc-window : dark ? #000000 : #ffffff;
+    out property <color> staged-wash: hc ? hc-window : dark ? #3b3019 : #fff4ce;
+    out property <color> success: hc ? hc-text : dark ? #6ccb5f : #0f7b0f;
+    out property <color> success-wash: hc ? hc-window : dark ? #393d1b : #dff6dd;
+    out property <color> danger: hc ? hc-text : dark ? #ff99a4 : #c42b1c;                    // error / erases data
+    out property <color> danger-wash: hc ? hc-window : dark ? #442726 : #fde7e9;
+    out property <color> scrim: hc ? #000000b3 : dark ? #0000008c : #0000004d;
+    out property <color> shadow: hc ? transparent : dark ? #00000099 : #00000029;
 
     // The disk map: data partitions in the accent family, Windows' own partitions in slate,
     // free space as an outline only.
-    out property <color> seg-data: dark ? accent-dark.with-alpha(0.10) : accent-light.with-alpha(0.06);
-    out property <color> seg-used: dark ? accent-dark.with-alpha(0.30) : accent-light.with-alpha(0.20);
-    out property <color> seg-sys: dark ? #34373c : #eceef1;
-    out property <color> seg-sys-bar: dark ? #7d848e : #8e96a1;
+    out property <color> seg-data: hc ? hc-window : dark ? accent-dark.with-alpha(0.10) : accent-light.with-alpha(0.06);
+    out property <color> seg-used: hc ? hc-button : dark ? accent-dark.with-alpha(0.30) : accent-light.with-alpha(0.20);
+    out property <color> seg-sys: hc ? hc-window : dark ? #34373c : #eceef1;
+    out property <color> seg-sys-bar: hc ? hc-gray : dark ? #7d848e : #8e96a1;
 
     out property <length> fs-caption: 12px;
     out property <length> fs-body: 14px;
     out property <length> fs-card: 15px;
     out property <length> fs-subtitle: 20px;
-    out property <length> fs-title: 28px;
-    out property <length> pad: 36px;
+    out property <length> fs-title: compact ? 24px : 28px;
+    out property <length> pad: compact ? 20px : 36px;
     out property <duration> quick: 120ms;
     out property <duration> settle: 260ms;
 }
@@ -144,6 +158,40 @@ component Icon inherits Text {
     accessible-role: none;
 }
 
+component FocusRing inherits Rectangle {
+    in property <bool> show;
+    in property <length> radius: 6px;
+    border-radius: radius;
+    border-width: show ? 2px : 0px;
+    border-color: Theme.ink;
+}
+
+// Makes a clickable surface a stop for Tab: Enter or Space activates it, and a ring shows focus.
+// Put it before the surface's TouchArea, so clicks still reach that.
+component Focusable inherits Rectangle {
+    in property <bool> enabled: true;
+    in property <length> radius: 6px;
+    // how far the ring sits outside the surface (negative: inside, for surfaces that clip)
+    in property <length> outset: 3px;
+    callback activated();
+    fs := FocusScope {
+        enabled: root.enabled;
+        focus-on-click: false;
+        key-pressed(e) => {
+            if e.text == " " || e.text == Key.Return { root.activated(); return accept; }
+            reject
+        }
+    }
+    FocusRing {
+        show: fs.has-focus;
+        x: -root.outset;
+        y: -root.outset;
+        width: root.width + 2 * root.outset;
+        height: root.height + 2 * root.outset;
+        radius: root.radius + root.outset;
+    }
+}
+
 global Scrolling {
     in-out property <length> inset: 0px;
 }
@@ -188,6 +236,7 @@ component MoreHint inherits Rectangle {
         accessible-label: L.en ? "Show more" : "اعرض المزيد";
         accessible-action-default => { root.page-down(); }
         Icon { text: "\u{E70D}"; font-size: 12px; color: Theme.muted; }
+        Focusable { radius: 16px; activated => { root.page-down(); } }
         ta := TouchArea { mouse-cursor: pointer; clicked => { root.page-down(); } }
     }
 }
@@ -205,14 +254,6 @@ component ScrollView inherits Rectangle {
         inset: Scrolling.inset;
         page-down => { sv.content-y = max(sv.visible-height - sv.content-height, sv.content-y - sv.visible-height * 0.8); }
     }
-}
-
-component FocusRing inherits Rectangle {
-    in property <bool> show;
-    in property <length> radius: 6px;
-    border-radius: radius;
-    border-width: show ? 2px : 0px;
-    border-color: Theme.ink;
 }
 
 // kind: 0 = accent, 1 = standard, 2 = subtle, 3 = danger, 4 = subtle danger
@@ -299,6 +340,7 @@ component Toggle inherits Rectangle {
         background: root.on ? Theme.on-accent : Theme.muted;
         animate x, width, height { duration: Theme.quick; easing: ease-out; }
     }
+    Focusable { radius: 10px; activated => { root.toggled(); } }
     ta := TouchArea { mouse-cursor: pointer; clicked => { root.toggled(); } }
 }
 
@@ -307,6 +349,9 @@ component Tag inherits Rectangle {
     in property <int> tone;
     height: 20px;
     border-radius: 10px;
+    // high contrast: an outline in the text's colour, as the tints are gone
+    border-width: Theme.hc ? 1px : 0px;
+    border-color: tone == 1 ? Theme.accent : tone == 2 ? Theme.staged : Theme.ink;
     background: tone == 1 ? Theme.accent-wash : tone == 2 ? Theme.staged-wash : tone == 3 ? Theme.danger-wash : tone == 4 ? Theme.success-wash : Theme.subtle-strong;
     HorizontalLayout {
         padding-left: 8px;
@@ -362,6 +407,8 @@ component Chip inherits Rectangle {
     animate background { duration: Theme.quick; }
     accessible-role: button;
     accessible-label: text;
+    accessible-checkable: true;
+    accessible-checked: selected;
     accessible-action-default => { clicked(); }
     label := Text {
         text: root.text;
@@ -371,6 +418,7 @@ component Chip inherits Rectangle {
         horizontal-alignment: center;
         vertical-alignment: center;
     }
+    Focusable { radius: 15px; activated => { root.clicked(); } }
     ta := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
 }
 
@@ -387,6 +435,7 @@ component IconBtn inherits Rectangle {
     accessible-label: label;
     accessible-action-default => { clicked(); }
     Icon { text: root.icon; font-size: 14px; color: root.danger && ta.has-hover ? Theme.danger : Theme.muted; }
+    Focusable { radius: 4px; activated => { root.clicked(); } }
     ta := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
 }
 
@@ -441,8 +490,9 @@ component LangSwitch inherits Rectangle {
     row := HorizontalLayout {
         padding-left: 10px;
         padding-right: 10px;
-        Text { text: L.en ? "العربية" : "English"; font-size: 12px; color: Theme.ink; vertical-alignment: center; }
+        Text { text: Theme.compact ? (L.en ? "ع" : "EN") : L.en ? "العربية" : "English"; font-size: 12px; color: Theme.ink; vertical-alignment: center; }
     }
+    Focusable { radius: 12px; activated => { root.clicked(); } }
     ta := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
 }
 
@@ -456,11 +506,25 @@ component NavRow inherits Rectangle {
     height: 36px;
     border-radius: 4px;
     background: ta.pressed ? Theme.subtle : selected || ta.has-hover ? Theme.subtle-strong : transparent;
+    border-width: Theme.hc && ta.has-hover && !selected ? 1px : 0px;
+    border-color: Theme.ink;
     animate background { duration: Theme.quick; }
     accessible-role: tab;
-    accessible-label: label;
+    accessible-item-selectable: true;
+    accessible-item-selected: selected;
+    accessible-label: root.badge > 0 ? label + " (" + root.badge + ")" : label;
     accessible-action-default => { select(); }
-    HorizontalLayout {
+    if Theme.compact: Icon { text: root.icon; }
+    // compact: a waiting count or activity shows as a dot on the icon
+    if Theme.compact && (root.badge > 0 || root.dot): Rectangle {
+        x: parent.width / 2 + 6px;
+        y: 6px;
+        width: 8px;
+        height: 8px;
+        border-radius: 4px;
+        background: root.badge > 0 ? Theme.staged : Theme.accent;
+    }
+    if !Theme.compact: HorizontalLayout {
         padding-left: L.en ? 16px : 12px;
         padding-right: L.en ? 12px : 16px;
         spacing: 14px;
@@ -497,7 +561,14 @@ component NavRow inherits Rectangle {
         background: Theme.accent;
         animate height { duration: Theme.settle; easing: cubic-bezier(0, 0, 0, 1); }
     }
+    Focusable { radius: 4px; outset: 0px; activated => { root.select(); } }
     ta := TouchArea { mouse-cursor: pointer; clicked => { root.select(); } }
+}
+
+// An action in the menu (the theme switch), not a page: Narrator reads it as a button.
+component MenuAction inherits NavRow {
+    accessible-role: button;
+    accessible-item-selectable: false;
 }
 
 component Card inherits Rectangle {
@@ -532,19 +603,22 @@ component SegView inherits Rectangle {
     border-radius: 6px;
     clip: true;
     background: free ? (ta.has-hover ? Theme.subtle : transparent) : s.tone == 0 ? Theme.seg-data : Theme.seg-sys;
-    border-width: selected ? 2px : (free || s.staged) ? 1px : 0px;
+    border-width: selected ? 2px : (free || s.staged || Theme.hc) ? 1px : 0px;
     border-color: selected ? Theme.ink : s.staged ? Theme.staged : Theme.strong-stroke.with-alpha(0.45);
     accessible-role: button;
     accessible-label: s.label + " " + s.sub;
+    accessible-item-selectable: true;
+    accessible-item-selected: selected;
     accessible-action-default => { select(); }
 
     // used space fills from the start of the partition
+    // (high contrast: a bar along the bottom, as text can't sit on a fill there)
     if !free && s.used > 0: Rectangle {
-        y: 0;
-        height: parent.height;
+        y: Theme.hc ? parent.height - 4px : 0;
+        height: Theme.hc ? 4px : parent.height;
         width: parent.width * clamp(s.used, 0, 1);
         x: L.en ? 0px : parent.width - self.width;
-        background: s.staged ? Theme.staged.with-alpha(0.22) : Theme.seg-used;
+        background: Theme.hc ? (s.staged ? Theme.staged : Theme.accent) : s.staged ? Theme.staged.with-alpha(0.22) : Theme.seg-used;
     }
     // kind bar along the top
     if !free: Rectangle {
@@ -576,6 +650,7 @@ component SegView inherits Rectangle {
             overflow: elide;
         }
     }
+    Focusable { radius: 6px; outset: 0px; activated => { root.select(); } }
     ta := TouchArea { mouse-cursor: pointer; clicked => { root.select(); } }
 }
 
@@ -606,10 +681,21 @@ component PartRowView inherits Rectangle {
     callback action(string);
 
     border-radius: 6px;
+    // Narrator: one item of the disk's list, its name and size first, then what it is
+    accessible-role: list-item;
+    accessible-label: r.title + ", " + r.size;
+    accessible-description: r.staged-text != "" ? r.detail + ". " + r.staged-text : r.detail;
+    accessible-item-selectable: true;
+    accessible-item-selected: selected;
+    accessible-action-default => { select(); }
     background: selected ? Theme.subtle-strong : ta.has-hover ? Theme.subtle : transparent;
+    // high contrast has no tints: the selected row gets an outline instead
+    border-width: Theme.hc && (selected || ta.has-hover) ? (selected ? 2px : 1px) : 0px;
+    border-color: selected ? Theme.accent : Theme.ink;
     animate background { duration: Theme.quick; }
 
     // first, so the action buttons above it get their own clicks
+    Focusable { radius: 6px; outset: 0px; activated => { root.select(); } }
     ta := TouchArea { mouse-cursor: pointer; clicked => { root.select(); } }
     VerticalLayout {
         padding-left: 12px;
@@ -704,6 +790,19 @@ component PartRowView inherits Rectangle {
     }
 }
 
+// A disk's own actions, in its card's header.
+component DiskActions inherits HorizontalLayout {
+    in property <DiskView> d;
+    in property <bool> busy;
+    callback disk-action(string, int);
+    spacing: 2px;
+    alignment: L.en ? end : start;
+    if !root.d.raw: Btn { kind: 2; text: L.en ? "Surface test" : "فحص السطح"; icon: "\u{E9D9}"; clicked => { root.disk-action("surface", root.d.number); } }
+    if root.d.can-convert: Btn { layout-order: L.en ? -1 : 0; kind: 2; text: root.d.convert-text; icon: "\u{E8AB}"; enabled: !root.busy; clicked => { root.disk-action("convert-style", root.d.number); } }
+    if root.d.can-clone: Btn { layout-order: L.en ? -2 : 0; kind: 2; text: L.en ? "Clone" : "استنساخ"; icon: "\u{E8C8}"; enabled: !root.busy; clicked => { root.disk-action("clone", root.d.number); } }
+    if !root.d.raw: Btn { layout-order: L.en ? -3 : 0; kind: 2; text: L.en ? "Save to an image" : "حفظ في صورة"; icon: "\u{E74E}"; enabled: !root.busy; clicked => { root.disk-action("image", root.d.number); } }
+}
+
 component DiskCard inherits Card {
     in property <DiskView> d;
     in property <string> selected;
@@ -725,14 +824,7 @@ component DiskCard inherits Card {
                 alignment: center;
                 spacing: 4px;
                 Text { text: root.d.size; font-size: 18px; font-weight: 600; color: Theme.ink; horizontal-alignment: Theme.end; }
-                HorizontalLayout {
-                    spacing: 2px;
-                    alignment: L.en ? end : start;
-                    if !root.d.raw: Btn { kind: 2; text: L.en ? "Surface test" : "فحص السطح"; icon: "\u{E9D9}"; clicked => { root.disk-action("surface", root.d.number); } }
-                    if root.d.can-convert: Btn { layout-order: L.en ? -1 : 0; kind: 2; text: root.d.convert-text; icon: "\u{E8AB}"; enabled: !root.busy; clicked => { root.disk-action("convert-style", root.d.number); } }
-                    if root.d.can-clone: Btn { layout-order: L.en ? -2 : 0; kind: 2; text: L.en ? "Clone" : "استنساخ"; icon: "\u{E8C8}"; enabled: !root.busy; clicked => { root.disk-action("clone", root.d.number); } }
-                    if !root.d.raw: Btn { layout-order: L.en ? -3 : 0; kind: 2; text: L.en ? "Save to an image" : "حفظ في صورة"; icon: "\u{E74E}"; enabled: !root.busy; clicked => { root.disk-action("image", root.d.number); } }
-                }
+                if !Theme.compact: DiskActions { d: root.d; busy: root.busy; disk-action(a, n) => { root.disk-action(a, n); } }
             }
             Rectangle { layout-order: L.en ? -1 : 0; horizontal-stretch: 1; }
             VerticalLayout { layout-order: L.en ? -2 : 0;
@@ -751,6 +843,8 @@ component DiskCard inherits Card {
                 GlyphTile { glyph: root.d.glyph; }
             }
         }
+        // compact: the disk's actions go under its name
+        if Theme.compact: DiskActions { d: root.d; busy: root.busy; disk-action(a, n) => { root.disk-action(a, n); } }
         if !root.d.raw: DiskMap {
             segs: root.d.segs;
             selected: root.selected;
@@ -793,7 +887,7 @@ component StatTile inherits Card {
             horizontal-stretch: 1;
             alignment: center;
             spacing: 1px;
-            Text { text: root.s.label; color: Theme.muted; font-size: Theme.fs-caption; horizontal-alignment: Theme.start; }
+            Text { text: root.s.label; color: Theme.muted; font-size: Theme.fs-caption; horizontal-alignment: Theme.start; overflow: elide; }
             Text { text: root.s.value; color: Theme.ink; font-size: 20px; font-weight: 600; horizontal-alignment: Theme.start; overflow: elide; }
             Text { text: root.s.sub; color: Theme.faint; font-size: 11.5px; horizontal-alignment: Theme.start; overflow: elide; }
         }
@@ -1127,6 +1221,86 @@ component ReviewDialog inherits Rectangle {
 }
 
 // mode: 0 hidden, 1 staged, 2 busy, 3 done, 4 error
+// The app closed unexpectedly last time: the report it saved, to copy into a GitHub issue.
+component CrashDialog inherits Rectangle {
+    in property <string> report;
+    in property <bool> copied;
+    callback copy();
+    callback open-issue();
+    callback close();
+
+    background: Theme.scrim;
+    init => { keys.focus(); }
+    TouchArea { clicked => { root.close(); } }
+    keys := FocusScope {
+        key-pressed(e) => {
+            if e.text == Key.Escape { root.close(); return accept; }
+            reject
+        }
+    }
+    Rectangle {
+        width: min(600px, root.width - 64px);
+        height: min(root.height - 80px, inner.preferred-height);
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+        border-radius: 8px;
+        clip: true;
+        background: Theme.layer;
+        border-width: 1px;
+        border-color: Theme.card-stroke;
+        drop-shadow-blur: 48px;
+        drop-shadow-offset-y: 16px;
+        drop-shadow-color: Theme.shadow;
+        accessible-role: groupbox;
+        accessible-label: L.en ? "The app closed unexpectedly" : "أُغلق البرنامج بشكل غير متوقع";
+        TouchArea { }
+        inner := VerticalLayout {
+            VerticalLayout {
+                padding: 24px;
+                padding-bottom: 12px;
+                spacing: 8px;
+                Text { text: L.en ? "The app closed unexpectedly last time" : "أُغلق البرنامج بشكل غير متوقع في المرة السابقة"; font-size: Theme.fs-subtitle; font-weight: 600; color: Theme.ink; horizontal-alignment: Theme.start; wrap: word-wrap; }
+                Text {
+                    text: L.en ? "A short report was saved on this PC only. Nothing was sent. To help fix it, copy the report and paste it into a bug report on GitHub. It shows what broke and where, not your files."
+                               : "حُفظ تقرير قصير في جهازك فقط، ولم يُرسل شيء. للمساعدة في إصلاح الخلل، انسخ التقرير والصقه في بلاغ على GitHub. يبيّن التقرير ما تعطّل وأين، ولا يحوي ملفاتك.";
+                    color: Theme.muted;
+                    horizontal-alignment: Theme.start;
+                    wrap: word-wrap;
+                }
+            }
+            Rectangle {
+                height: min(220px, report-text.preferred-height + 24px);
+                background: Theme.card;
+                border-width: 1px;
+                border-color: Theme.card-stroke;
+                StdScrollView {
+                    report-text := Text {
+                        x: 24px;
+                        y: 12px;
+                        width: parent.width - 48px;
+                        text: root.report;
+                        color: Theme.ink;
+                        font-family: "Consolas";
+                        font-size: Theme.fs-caption;
+                        wrap: word-wrap;
+                        accessible-role: text;
+                    }
+                }
+            }
+            HorizontalLayout {
+                padding: 24px;
+                padding-top: 16px;
+                spacing: 8px;
+                alignment: L.en ? end : start;
+                if L.en: Btn { kind: 2; text: "Close"; clicked => { root.close(); } }
+                Btn { kind: 1; text: L.en ? "Report on GitHub" : "أبلغ في GitHub"; icon: "\u{E8A7}"; clicked => { root.open-issue(); } }
+                Btn { layout-order: L.en ? 0 : -1; kind: 0; text: root.copied ? (L.en ? "Copied" : "نُسخ") : (L.en ? "Copy the report" : "انسخ التقرير"); icon: root.copied ? "\u{E73E}" : "\u{E8C8}"; clicked => { root.copy(); } }
+                if !L.en: Btn { kind: 2; text: "إغلاق"; clicked => { root.close(); } }
+            }
+        }
+    }
+}
+
 component Tray inherits Rectangle {
     in property <int> mode;
     in property <string> text;
@@ -1138,6 +1312,11 @@ component Tray inherits Rectangle {
     callback resume();
 
     height: 68px;
+    // Narrator reads it as it changes: waiting changes, progress, then the result
+    accessible-role: groupbox;
+    accessible-label: text;
+    accessible-description: detail;
+    accessible-live-region: mode == 4 ? AccessibleLiveness.assertive : AccessibleLiveness.polite;
     border-radius: 8px;
     background: Theme.card;
     border-width: 1px;
@@ -1190,7 +1369,10 @@ component ChoiceCard inherits Rectangle {
     border-color: selected ? Theme.accent.with-alpha(0.6) : Theme.card-stroke;
     opacity: enabled || selected ? 1 : 0.5;
     accessible-role: button;
-    accessible-label: v.label;
+    accessible-label: v.label + " " + v.sub;
+    accessible-checkable: true;
+    accessible-checked: selected;
+    accessible-enabled: enabled;
     accessible-action-default => { clicked(); }
     inner := VerticalLayout {
         padding-left: 14px;
@@ -1200,6 +1382,7 @@ component ChoiceCard inherits Rectangle {
         Text { text: root.v.label; color: root.selected ? Theme.accent : Theme.ink; font-weight: 600; horizontal-alignment: Theme.start; }
         Text { text: root.v.sub; color: Theme.muted; font-size: 11.5px; horizontal-alignment: Theme.start; }
     }
+    Focusable { enabled: root.enabled; radius: 6px; activated => { root.clicked(); } }
     ta := TouchArea { enabled: root.enabled; mouse-cursor: pointer; clicked => { root.clicked(); } }
 }
 
@@ -1242,6 +1425,7 @@ component SpaceRowView inherits Rectangle {
     accessible-role: button;
     accessible-label: r.name + " " + r.size;
     accessible-action-default => { if r.can-open { open(); } }
+    Focusable { enabled: root.r.can-open; radius: 6px; outset: 0px; activated => { root.open(); } }
     ta := TouchArea { mouse-cursor: root.r.can-open ? pointer : default; clicked => { if root.r.can-open { root.open(); } } }
     HorizontalLayout {
         padding-left: 12px;
@@ -1304,8 +1488,8 @@ export component AppWindow inherits Window {
     icon: @image-url("../assets/app-64.png");
     preferred-width: 1180px;
     preferred-height: 800px;
-    min-width: 920px;
-    min-height: 640px;
+    min-width: 760px;
+    min-height: 480px;
     background: Theme.canvas;
     default-font-family: "IBM Plex Sans Arabic";
     default-font-size: Theme.fs-body;
@@ -1454,6 +1638,15 @@ export component AppWindow inherits Window {
     callback cancel-update();
     callback restart-app();
     callback open-instagram();
+    // a crash report saved last time (see crash.rs)
+    in property <string> crash-report;
+    in property <bool> crash-copied;
+    in property <bool> has-crash;
+    in-out property <bool> show-crash;
+    callback crash-copy();
+    callback crash-open-issue();
+    callback crash-close();
+    callback crash-show();
     callback auto-update-changed(bool);
     callback dlg-changed();
     callback dlg-size-typed(string);
@@ -1464,6 +1657,9 @@ export component AppWindow inherits Window {
     public function set-dark(dark: bool) {
         Palette.color-scheme = dark ? ColorScheme.dark : ColorScheme.light;
     }
+
+    init => { Theme.compact = self.width < 1100px; }
+    changed width => { Theme.compact = self.width < 1100px; }
 
     HorizontalLayout {
         // ---- content (end side = left in Arabic)
@@ -1643,6 +1839,10 @@ export component AppWindow inherits Window {
                                     height: 48px;
                                     border-radius: 6px;
                                     background: fta.has-hover ? Theme.subtle : transparent;
+                                    accessible-role: button;
+                                    accessible-label: (L.en ? "Show in Explorer: " : "أظهره في المستكشف: ") + f.name + " " + f.size;
+                                    accessible-action-default => { root.space-show-file(f.index); }
+                                    Focusable { radius: 6px; outset: 0px; activated => { root.space-show-file(f.index); } }
                                     fta := TouchArea { mouse-cursor: pointer; clicked => { root.space-show-file(f.index); } }
                                     HorizontalLayout {
                                         padding-left: 10px;
@@ -2098,6 +2298,15 @@ export component AppWindow inherits Window {
                                     Text { horizontal-stretch: 1; text: l.value; color: Theme.ink; horizontal-alignment: Theme.start; wrap: word-wrap; }
                                     Text { layout-order: L.en ? -1 : 0; width: 150px; text: l.label; color: Theme.muted; horizontal-alignment: Theme.start; }
                                 }
+                                if root.has-crash: HorizontalLayout {
+                                    spacing: 16px;
+                                    HorizontalLayout {
+                                        horizontal-stretch: 1;
+                                        alignment: L.en ? start : end;
+                                        Btn { kind: 1; text: L.en ? "Show the last crash report" : "اعرض تقرير آخر عطل"; icon: "\u{E9F9}"; clicked => { root.crash-show(); } }
+                                    }
+                                    Text { layout-order: L.en ? -1 : 0; width: 150px; text: L.en ? "Crash reports" : "تقارير الأعطال"; color: Theme.muted; horizontal-alignment: Theme.start; vertical-alignment: center; }
+                                }
                             }
                         }
                     }
@@ -2120,13 +2329,20 @@ export component AppWindow inherits Window {
 
         // ---- rail (start side = right in Arabic)
         VerticalLayout { layout-order: L.en ? -1 : 0;
-            width: 264px;
-            padding-left: 12px;
-            padding-right: 12px;
+            width: Theme.compact ? 64px : 264px;
+            padding-left: Theme.compact ? 8px : 12px;
+            padding-right: Theme.compact ? 8px : 12px;
             padding-top: 16px;
             padding-bottom: 14px;
             spacing: 2px;
-            HorizontalLayout {
+            if Theme.compact: VerticalLayout {
+                padding-bottom: 14px;
+                spacing: 12px;
+                alignment: start;
+                HorizontalLayout { alignment: center; Image { width: 28px; height: 28px; source: @image-url("../assets/app-64.png"); accessible-role: image; accessible-label: L.en ? "Rust Partition Manager" : "مدير الأقسام"; } }
+                HorizontalLayout { alignment: center; LangSwitch { clicked => { root.language-changed(!L.en); } } }
+            }
+            if !Theme.compact: HorizontalLayout {
                 padding-left: L.en ? 6px : 0px;
                 padding-right: L.en ? 0px : 6px;
                 padding-bottom: 18px;
@@ -2139,7 +2355,7 @@ export component AppWindow inherits Window {
                     Text { text: L.en ? "Partition Manager" : "مدير الأقسام"; font-size: 14px; font-weight: 600; color: Theme.ink; horizontal-alignment: Theme.start; }
                     Text { text: "Rust Edition"; font-size: 11px; color: Theme.faint; horizontal-alignment: Theme.start; }
                 }
-                Image { layout-order: L.en ? -3 : 0; width: 28px; height: 28px; source: @image-url("../assets/app-64.png"); }
+                Image { layout-order: L.en ? -3 : 0; width: 28px; height: 28px; source: @image-url("../assets/app-64.png"); accessible-role: none; }
             }
             NavRow {
                 label: L.en ? "Disks" : "الأقراص";
@@ -2169,7 +2385,7 @@ export component AppWindow inherits Window {
                 select => { root.select-page("tools"); }
             }
             Rectangle { vertical-stretch: 1; }
-            if !root.elevated: Rectangle {
+            if !root.elevated && !Theme.compact: Rectangle {
                 height: rail-note.preferred-height + 20px;
                 border-radius: 6px;
                 background: Theme.subtle;
@@ -2197,7 +2413,7 @@ export component AppWindow inherits Window {
                 selected: root.page == "about";
                 select => { root.select-page("about"); }
             }
-            NavRow {
+            MenuAction {
                 label: Theme.dark ? (L.en ? "Light mode" : "المظهر الفاتح") : (L.en ? "Dark mode" : "المظهر الداكن");
                 icon: Theme.dark ? "\u{E706}" : "\u{E708}";
                 select => {
@@ -2206,6 +2422,18 @@ export component AppWindow inherits Window {
                 }
             }
         }
+    }
+
+    if root.show-crash: CrashDialog {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+        report: root.crash-report;
+        copied: root.crash-copied;
+        copy => { root.crash-copy(); }
+        open-issue => { root.crash-open-issue(); }
+        close => { root.crash-close(); }
     }
 
     if root.show-review: ReviewDialog {

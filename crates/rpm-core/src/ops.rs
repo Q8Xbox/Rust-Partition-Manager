@@ -66,8 +66,15 @@ pub enum Op {
     RepairBoot,
     /// Put back a partition table saved before an earlier apply. `layout` is the table as
     /// `table::Layout` bytes, in base64; `size` is the disk's size when it was saved, and it must
-    /// still match. Only the table changes: no sector of any partition is touched.
-    RestoreTable { disk: u32, size: u64, layout: String },
+    /// still match. Only the table changes: no sector of any partition is touched. `letters` are
+    /// the drive letters the partitions had then (by offset): each is given back if it is free.
+    RestoreTable {
+        disk: u32,
+        size: u64,
+        layout: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        letters: Vec<(u64, char)>,
+    },
     /// Finish a move that stopped part-way (a power cut, an error): the partition of `size`
     /// bytes still listed at `from` goes on to `to`, from where its journal says it stopped.
     ResumeMove { disk: u32, from: u64, to: u64, size: u64 },
@@ -924,7 +931,7 @@ pub fn apply(disks: &mut [Disk], elsewhere: &BTreeSet<char>, op: &Op) -> Result<
                 v.free = new_size.saturating_sub(used);
             }
         }
-        Op::RestoreTable { disk, size, layout } => {
+        Op::RestoreTable { disk, size, layout, .. } => {
             let d = disks.iter_mut().find(|d| d.number == *disk).ok_or(OpError::NoDisk)?;
             if d.size != *size {
                 return Err(OpError::Changed);
@@ -1412,19 +1419,19 @@ mod tests {
             }
             out
         };
-        let restore = Op::RestoreTable { disk: 1, size: d.size, layout: enc(&l) };
+        let restore = Op::RestoreTable { disk: 1, size: d.size, layout: enc(&l), letters: vec![] };
         let sim = simulate(&[w.clone(), d.clone()], &none(), std::slice::from_ref(&restore)).unwrap();
         assert_eq!(sim[1].partitions.len(), 1);
         assert_eq!((sim[1].partitions[0].offset, sim[1].partitions[0].size, sim[1].partitions[0].kind), (MIB, 10 * GIB, Kind::Basic));
         assert_eq!(restore.changed_disks(), vec![1]);
         // a disk of another size, the disk Windows runs from, a table that doesn't fit
-        let other = Op::RestoreTable { disk: 1, size: d.size + MIB, layout: enc(&l) };
+        let other = Op::RestoreTable { disk: 1, size: d.size + MIB, layout: enc(&l), letters: vec![] };
         assert_eq!(simulate(&[w.clone(), d.clone()], &none(), &[other]).unwrap_err().1, OpError::Changed);
-        let on_windows = Op::RestoreTable { disk: 0, size: w.size, layout: enc(&l) };
+        let on_windows = Op::RestoreTable { disk: 0, size: w.size, layout: enc(&l), letters: vec![] };
         assert_eq!(simulate(&[w.clone(), d.clone()], &none(), &[on_windows]).unwrap_err().1, OpError::SystemDisk);
         let mut past = l.clone();
         past.entries[0].length = d.size;
-        let bad = Op::RestoreTable { disk: 1, size: d.size, layout: enc(&past) };
+        let bad = Op::RestoreTable { disk: 1, size: d.size, layout: enc(&past), letters: vec![] };
         assert_eq!(simulate(&[w.clone(), d.clone()], &none(), &[bad]).unwrap_err().1, OpError::BadTable);
         let mut overlap = l.clone();
         let mut e2 = e.clone();

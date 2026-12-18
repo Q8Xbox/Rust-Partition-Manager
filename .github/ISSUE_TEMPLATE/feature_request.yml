@@ -1,0 +1,21 @@
+name: Feature request
+description: Suggest something the app could do, or do better.
+title: "[Idea] "
+labels: [enhancement]
+body:
+  - type: textarea
+    id: need
+    attributes:
+      label: What would you like to do?
+      description: The task you're trying to get done, rather than how the app should do it.
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: How could the app help?
+  - type: textarea
+    id: now
+    attributes:
+      label: How do you do it today?
+      description: Another tool, a command, or a workaround.

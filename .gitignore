@@ -3,6 +3,9 @@
 /*
 !/.gitignore
 !/.cargo/
+!/.github/
+!/CHANGELOG.md
+!/SECURITY.md
 !/Cargo.toml
 !/Cargo.lock
 !/README.md

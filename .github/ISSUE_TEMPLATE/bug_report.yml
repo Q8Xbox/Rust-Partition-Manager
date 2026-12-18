@@ -1,0 +1,61 @@
+name: Bug report
+description: Something went wrong, or the app closed unexpectedly.
+title: "[Bug] "
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for taking the time to report this. Before you send it, check that
+        nothing below shows something you'd rather keep private, such as disk serial numbers or folder names.
+  - type: input
+    id: version
+    attributes:
+      label: App version
+      description: About → version, for example 0.2.3.
+    validations:
+      required: true
+  - type: input
+    id: windows
+    attributes:
+      label: Windows version
+      description: For example Windows 11 24H2 (build 26100). Run `winver` to see it.
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What did you expect, and what happened instead?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Select disk 1
+        2. Move the partition to the right by 1 GB
+        3. Apply
+  - type: textarea
+    id: crash
+    attributes:
+      label: Crash report
+      description: If the app closed unexpectedly, open it again and choose **Copy the report**, then paste it here.
+      render: text
+  - type: textarea
+    id: log
+    attributes:
+      label: Apply log
+      description: If an apply went wrong, open **History → Open the log** and attach the file, or paste the lines around the error.
+      render: text
+  - type: dropdown
+    id: data
+    attributes:
+      label: Is any data missing?
+      options:
+        - "No"
+        - "Yes: a partition or files are missing"
+        - "I don't know yet"
+    validations:
+      required: true

@@ -20,8 +20,12 @@
 # one release that moves them over is built with the new certificate inside, but its latest.json is
 # signed with the old key (-ManifestKey <old thumbprint>) and checked by the previous release's exe
 # (-VerifyWith <old exe>), since that is the program that will read it.
+#
+# Before anything is built, the screen check (tools\check-screens.ps1) must pass: a release never
+# goes out with a screen that changed without being approved. -SkipScreens leaves it out.
 param(
     [switch]$Upload,
+    [switch]$SkipScreens,
     [string]$ManifestKey = "",
     [string]$VerifyWith = "",
     [string]$RemoteDir = "",
@@ -38,6 +42,11 @@ $pinned = New-Object Security.Cryptography.X509Certificates.X509Certificate2 (Jo
 if ($pinned.Thumbprint -ne $Thumb) { throw "crates\rpm-app\assets\codesign.cer is not the signing certificate" }
 $cert = Get-Item "Cert:\CurrentUser\My\$Thumb" -ErrorAction SilentlyContinue
 if (-not $cert -or -not $cert.HasPrivateKey) { throw "the signing certificate is not in Cert:\CurrentUser\My (import the backup .pfx of the release certificate first)" }
+
+if (-not $SkipScreens) {
+    & powershell -ExecutionPolicy Bypass -File (Join-Path $root "tools\check-screens.ps1")
+    if ($LASTEXITCODE -ne 0) { throw "the screen check failed: see target\screens, and approve intended changes with tools\check-screens.ps1 -Accept" }
+}
 
 $version = (Select-String -Path Cargo.toml -Pattern '^version = "(\d+\.\d+\.\d+)"').Matches[0].Groups[1].Value
 Write-Host "Rust Partition Manager $version"

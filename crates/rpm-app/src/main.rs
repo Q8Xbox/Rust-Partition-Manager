@@ -13,6 +13,7 @@
 mod lang;
 
 mod apply;
+mod crash;
 mod tables;
 mod cli;
 mod space;
@@ -38,6 +39,15 @@ pub fn data_dir() -> std::path::PathBuf {
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     lang::load();
+    crash::install(match args.first().map(String::as_str) {
+        None => "window",
+        Some("--apply") => "apply helper",
+        Some("--surface") => "surface test helper",
+        Some("--recover") => "partition search helper",
+        Some("--install-update") => "update installer",
+        Some("--test-panic") => "test",
+        Some(_) => "command line",
+    });
     match args.first().map(String::as_str) {
         Some("--apply") => apply::helper(&args[1..]),
         Some("--surface") => surface::helper(&args[1..]),
@@ -49,6 +59,9 @@ fn main() -> ExitCode {
             },
             _ => ExitCode::from(4),
         },
+        // test of the crash report (debug builds only)
+        #[cfg(debug_assertions)]
+        Some("--test-panic") => panic!("a test of the crash report"),
         #[cfg(feature = "shots")]
         Some("--shots") => ui::shots(std::path::Path::new(args.get(1).map(String::as_str).unwrap_or("shots")), args.get(2).map(String::as_str) == Some("en")),
         Some(_) => cli::run(&args),

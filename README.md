@@ -7,10 +7,11 @@
 **A disk and partition manager for Windows, written in Rust.**
 Plan every change, review it, then apply it in one step.
 
+[![CI](https://github.com/Q8Xbox/Rust-Partition-Manager/actions/workflows/ci.yml/badge.svg)](https://github.com/Q8Xbox/Rust-Partition-Manager/actions/workflows/ci.yml)
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011%20x64-0078D4)
 ![Language](https://img.shields.io/badge/made%20with-Rust-B7410E)
 ![UI](https://img.shields.io/badge/UI-Slint-2379F4)
-![Version](https://img.shields.io/badge/version-0.2.2-2E7D32)
+[![Release](https://img.shields.io/github/v/release/Q8Xbox/Rust-Partition-Manager?color=2E7D32)](https://github.com/Q8Xbox/Rust-Partition-Manager/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-yellow)](LICENSE)
 
 **[Download the latest version](https://github.com/Q8Xbox/Rust-Partition-Manager/releases/latest/download/RustPartitionManager.exe)** · single signed `.exe`, about 12 MB, no installer · [all releases](https://github.com/Q8Xbox/Rust-Partition-Manager/releases)
@@ -79,6 +80,12 @@ away. Light and dark themes follow the system.
 - Windows 11 readiness check (TPM, Secure Boot, CPU, memory)
 - A history of everything applied, with its result
 
+### Accessibility
+- Every control is reachable with **Tab** and works with **Enter** or **Space**, with a visible focus ring
+- Named for Narrator and other screen readers: partitions read as list items with their size, the selected one says so, and the status of an apply is announced as it changes
+- **High contrast:** with a Windows contrast theme on, every colour comes from that theme, and outlines replace tints. It follows the setting while the app is open
+- At **150% and 200% display scaling** on a 1920×1080 screen the window still fits: the menu turns to icons and the disk actions move under the disk's name
+
 ## Safety model
 
 | Safeguard | What it means |
@@ -125,6 +132,11 @@ there yourself. Updates are verified before they are installed:
 - The downloaded file must match the size and SHA-256 listed in that manifest.
 - Nothing else is sent: no telemetry, no crash reports.
 
+If the app ever closes unexpectedly, a short report (version, Windows version, what broke and
+where) is saved on your PC only. The next time you open the app it offers the report, with
+**Copy the report** to paste into a [bug report](https://github.com/Q8Xbox/Rust-Partition-Manager/issues/new/choose).
+Nothing is sent automatically.
+
 Settings and history live in `%LOCALAPPDATA%\RustPartitionManager`.
 
 ## Build from source
@@ -159,10 +171,19 @@ rpm --recover <disk> quick|deep <report.json>    search for lost partitions
 ```
 
 Data folder (`%LOCALAPPDATA%\RustPartitionManager`): `logs\` holds one log per apply, `tables\`
-the partition tables saved before each apply, and `journal\` the progress of a move under way.
+the partition tables saved before each apply, `journal\` the progress of a move under way, and
+`crashes\` the crash reports.
 
 Interface screenshots without opening a window:
 `cargo build -p rpm-app --features shots`, then `rpm --shots <folder> [en]`.
+
+### Checks
+
+| Check | How | What it covers |
+|---|---|---|
+| Build, Clippy and unit tests | [GitHub Actions](.github/workflows/ci.yml), on every push and pull request | the planner, scripts, tables, journals, crash reports |
+| Screen check | `tools\check-screens.ps1` (also run by the release script) | 66 screens drawn with sample disks: English and Arabic, light, dark and high contrast, 150% and 200% scaling. Each is compared with its approved image in `crates/rpm-app/tests/screens`; changes are marked in red under `target\screens`. Approve an intended change with `-Accept`. |
+| Real disks | `tools\test-vhdx.ps1` (administrator) | every raw operation on two VHDX disks, files checked byte by byte |
 
 ## Project layout
 
@@ -183,11 +204,17 @@ Every user-facing string is written in both languages where it is used, with `l!
 
 1. Bump `version` in `Cargo.toml` (`[workspace.package]`).
 2. Write the notes in `tools/release/notes.txt` (Arabic) and `notes-en.txt` (English).
-3. Run `powershell -ExecutionPolicy Bypass -File tools\release\publish.ps1`. It builds, Authenticode-signs and timestamps the exe, writes and signs `latest.json`, and checks the result with the app itself.
+3. Run `powershell -ExecutionPolicy Bypass -File tools\release\publish.ps1`. It runs the screen check, builds, Authenticode-signs and timestamps the exe, writes and signs `latest.json`, and checks the result with the app itself.
 4. Add `-Upload -Server <user@host> -Key <ssh key> -RemoteDir <server folder>` to publish it to the update server, then attach the exe to a GitHub release as `RustPartitionManager.exe`.
 
 The signing key stays non-exportable in the Windows certificate store and never enters the
 repository.
+
+## Reporting problems
+
+- **A bug or an idea:** [open an issue](https://github.com/Q8Xbox/Rust-Partition-Manager/issues/new/choose). The bug form asks for the app's crash report and apply log, which never leave your PC unless you paste them.
+- **A security problem:** report it privately, as [SECURITY.md](SECURITY.md) explains.
+- **What changed in each version:** [CHANGELOG.md](CHANGELOG.md).
 
 ## Author
 
@@ -231,6 +258,11 @@ The bundled IBM Plex Sans Arabic fonts are licensed under the SIL Open Font Lice
   - النقل يكمل من حيث توقف بعد انقطاع الكهرباء، بسجل تقدّم يُحفظ على القرص.
   - أقسام BitLocker المشفّرة لا تُنسخ ولا تُنقل قطاعًا قطاعًا.
   - لا يُثبَّت أي برنامج تشغيل نواة.
+- **سهولة الوصول:**
+  - كل عنصر يُبلغ بمفتاح Tab ويعمل بـ Enter أو المسافة، مع إطار يبيّن موضع التركيز.
+  - يقرأ الراوي (Narrator) أسماء العناصر وحالة التطبيق أولًا بأول.
+  - يتبع وضع التباين العالي في Windows، ويتسع للشاشة عند تكبيرها 150% و200%.
+- **تقارير الأعطال:** إن أُغلق البرنامج بشكل غير متوقع يُحفظ تقرير في جهازك فقط، مع زر «انسخ التقرير» للصقه في بلاغ على GitHub. لا يُرسل شيء تلقائيًا.
 - **التحديث:** موقّع، ويرفض البرنامج أي إصدار لا يحمل توقيع المطوّر.
 
 **التحميل:** [RustPartitionManager.exe](https://github.com/Q8Xbox/Rust-Partition-Manager/releases/latest/download/RustPartitionManager.exe) من [صفحة الإصدارات](https://github.com/Q8Xbox/Rust-Partition-Manager/releases). ملف واحد بلا تثبيت، والرابط يعطي أحدث إصدار دائمًا.

@@ -1,5 +1,5 @@
 //! Small things the window needs from Windows: elevation, the accent colour, the icon font,
-//! the title bar colours, opening a web page.
+//! the title bar colours, opening a web page, the clipboard, high contrast.
 
 use std::ffi::c_void;
 use std::path::Path;
@@ -211,6 +211,68 @@ pub fn image_size(path: &Path) -> Result<u64, String> {
         r?;
         Ok(info.Anonymous.Size.VirtualSize)
     }
+}
+
+/// Put `text` on the clipboard (as Unicode text).
+pub fn copy_text(text: &str) -> Result<(), String> {
+    use windows::Win32::Foundation::HANDLE as H;
+    use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
+    use windows::Win32::Foundation::GlobalFree;
+    use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+    use windows::Win32::System::Ole::CF_UNICODETEXT;
+    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        // another program may hold the clipboard for a moment
+        let mut opened = false;
+        for _ in 0..10 {
+            if OpenClipboard(None).is_ok() {
+                opened = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+        if !opened {
+            return Err("the clipboard is in use by another program".into());
+        }
+        let r = (|| {
+            EmptyClipboard().map_err(|e| e.to_string())?;
+            let mem = GlobalAlloc(GMEM_MOVEABLE, wide.len() * 2).map_err(|e| e.to_string())?;
+            let p = GlobalLock(mem) as *mut u16;
+            if p.is_null() {
+                let _ = GlobalFree(Some(mem));
+                return Err("out of memory".to_string());
+            }
+            std::ptr::copy_nonoverlapping(wide.as_ptr(), p, wide.len());
+            let _ = GlobalUnlock(mem);
+            // the clipboard owns the memory from here on
+            if let Err(e) = SetClipboardData(CF_UNICODETEXT.0 as u32, Some(H(mem.0))) {
+                let _ = GlobalFree(Some(mem));
+                return Err(e.to_string());
+            }
+            Ok(())
+        })();
+        let _ = CloseClipboard();
+        r
+    }
+}
+
+/// Windows' high contrast colours, when high contrast is on (0xRRGGBB):
+/// [window, window text, highlight, highlight text, disabled text, link, button face, button text].
+pub fn high_contrast() -> Option<[u32; 8]> {
+    use windows::Win32::Graphics::Gdi::{COLOR_BTNFACE, COLOR_BTNTEXT, COLOR_GRAYTEXT, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_HOTLIGHT, COLOR_WINDOW, COLOR_WINDOWTEXT, GetSysColor};
+    use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
+    use windows::Win32::UI::WindowsAndMessaging::{SPI_GETHIGHCONTRAST, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW};
+    let mut hc = HIGHCONTRASTW { cbSize: size_of::<HIGHCONTRASTW>() as u32, ..Default::default() };
+    let ok = unsafe { SystemParametersInfoW(SPI_GETHIGHCONTRAST, hc.cbSize, Some(&mut hc as *mut _ as *mut c_void), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)) }.is_ok();
+    if !ok || (hc.dwFlags & HCF_HIGHCONTRASTON).0 == 0 {
+        return None;
+    }
+    // GetSysColor gives 0x00BBGGRR
+    let rgb = |i| {
+        let c = unsafe { GetSysColor(i) };
+        ((c & 0xff) << 16) | (c & 0xff00) | ((c >> 16) & 0xff)
+    };
+    Some([COLOR_WINDOW, COLOR_WINDOWTEXT, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_GRAYTEXT, COLOR_HOTLIGHT, COLOR_BTNFACE, COLOR_BTNTEXT].map(rgb))
 }
 
 #[cfg(test)]

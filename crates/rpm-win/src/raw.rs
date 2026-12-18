@@ -564,7 +564,7 @@ pub fn execute(op: &Op, progress: Progress) -> Result<String, String> {
         Op::CloneDisk { src, dst } => clone_disk(*src, *dst, progress),
         Op::Recover { disk, offset, size, fs, letter } => recover(*disk, *offset, *size, *fs, *letter),
         Op::ConvertStyle { disk, style } => convert_keep(*disk, *style),
-        Op::RestoreTable { disk, size, layout } => restore_table(*disk, *size, layout),
+        Op::RestoreTable { disk, size, layout, letters } => restore_table(*disk, *size, layout, letters),
         Op::ResumeMove { disk, from, to, size } => resume_move(*disk, *from, *to, *size, progress),
         Op::SaveImage { disk, part, path } => save_image(*disk, part.as_ref(), path, progress),
         Op::RestoreImage { path, disk, size } => restore_image(path, *disk, *size, progress),
@@ -1150,6 +1150,9 @@ pub struct SavedTable {
     /// The sectors before the first usable one, base64 (the MBR, and on GPT its header and
     /// entries): not written back, kept so a damaged table can be studied.
     pub head: String,
+    /// The drive letters the partitions had, by offset (tables saved before 0.2.4 have none).
+    #[serde(default)]
+    pub letters: Vec<(u64, char)>,
 }
 
 /// Read a disk's table (administrator). A disk without one has nothing to save.
@@ -1179,12 +1182,13 @@ pub fn save_table(disk: u32) -> Result<SavedTable, String> {
         partitions: l.used().filter(|e| l.style == Style::Gpt || rpm_core::model::kind_from_mbr(e.mbr_type) != Kind::Extended).count(),
         layout: storage::base64(&l.bytes()),
         head: storage::base64(buf.get(head_len)),
+        letters: d.partitions.iter().filter_map(|p| p.letter().map(|l| (p.offset, l))).collect(),
     })
 }
 
 /// Put a saved table back: every volume on the disk is locked and taken offline, the table
 /// is written, and the table that was there is put back if Windows refuses the saved one.
-fn restore_table(disk: u32, size: u64, layout: &str) -> Result<String, String> {
+fn restore_table(disk: u32, size: u64, layout: &str, letters: &[(u64, char)]) -> Result<String, String> {
     let d = fresh(disk)?;
     if d.size != size {
         return Err(format!("disk {disk} is not the size it was when its table was saved"));
@@ -1213,9 +1217,24 @@ fn restore_table(disk: u32, size: u64, layout: &str) -> Result<String, String> {
         });
     }
     drop(locks);
-    // Windows mounts the volumes again a moment later; their letters follow their ids
+    // Windows mounts the volumes again a moment later, then the letters they had go back
     std::thread::sleep(std::time::Duration::from_millis(1500));
-    Ok(String::new())
+    if letters.is_empty() {
+        return Ok(String::new());
+    }
+    let kept: Vec<String> = match storage::run(&script::give_letters(disk, letters)) {
+        Ok(out) => out.lines().filter_map(|l| l.trim().strip_prefix("KEPT ")).map(|l| format!("{l}:")).collect(),
+        Err(e) => {
+            crate::log::line(&format!("giving the drive letters back: {e}"));
+            letters.iter().map(|(_, l)| format!("{l}:")).collect()
+        }
+    };
+    Ok(if kept.is_empty() {
+        String::new()
+    } else {
+        // worded by the window (text::op_result)
+        format!("letters:{}", kept.join(" "))
+    })
 }
 
 #[cfg(test)]

@@ -30,6 +30,10 @@ const TRAY_ERROR: i32 = 4;
 /// A move stopped part-way and can be finished.
 const TRAY_RESUME: i32 = 5;
 
+/// The screen check (see screens.rs).
+#[cfg(all(test, feature = "shots"))]
+mod screens;
+
 #[derive(Debug, Clone)]
 enum DlgKind {
     Create { disk: u32, offset: u64, gap: u64 },
@@ -2105,6 +2109,7 @@ fn start_recover(ui: &AppWindow) {
 /// Every half second: progress of a space analysis, a surface test, a search for lost
 /// partitions, and of a plan being applied.
 fn tick(ui: &AppWindow) {
+    apply_high_contrast(ui);
     let changed = with(|m| {
         let mut changed = m.space_progress.is_some() && m.page == "space";
         if let Some(job) = &m.recover_job
@@ -2269,6 +2274,32 @@ fn apply_accent(ui: &AppWindow) {
     theme.set_accent_dark(rgb(p[1]));
 }
 
+/// Follow Windows' high contrast setting: on, every colour comes from the user's contrast theme.
+fn apply_high_contrast(ui: &AppWindow) {
+    set_high_contrast(ui, rpm_win::system::high_contrast());
+}
+
+fn set_high_contrast(ui: &AppWindow, colors: Option<[u32; 8]>) {
+    let theme = ui.global::<Theme>();
+    let Some([window, text, highlight, highlight_text, gray, link, button, button_text]) = colors else {
+        if theme.get_hc() {
+            theme.set_hc(false);
+        }
+        return;
+    };
+    theme.set_hc_window(rgb(window));
+    theme.set_hc_text(rgb(text));
+    theme.set_hc_highlight(rgb(highlight));
+    theme.set_hc_highlight_text(rgb(highlight_text));
+    theme.set_hc_gray(rgb(gray));
+    theme.set_hc_link(rgb(link));
+    theme.set_hc_button(rgb(button));
+    theme.set_hc_button_text(rgb(button_text));
+    if !theme.get_hc() {
+        theme.set_hc(true);
+    }
+}
+
 fn window_handle(ui: &AppWindow) -> Option<isize> {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use slint::winit_030::WinitWindowAccessor;
@@ -2329,6 +2360,7 @@ fn build() -> Option<AppWindow> {
     });
     let ui = AppWindow::new().ok()?;
     ui.global::<Theme>().set_icon_font(rpm_win::system::icon_font().into());
+    apply_high_contrast(&ui);
     ui.global::<L>().set_en(crate::lang::en());
     apply_accent(&ui);
     match std::fs::read_to_string(theme_path()).map(|s| s.trim().to_string()).as_deref() {
@@ -2716,6 +2748,29 @@ fn build() -> Option<AppWindow> {
         let _ = rpm_win::system::open_url(update::INSTAGRAM_URL);
     });
     let w = ui.as_weak();
+    ui.on_crash_copy(move || {
+        let Some(ui) = w.upgrade() else { return };
+        ui.set_crash_copied(rpm_win::system::copy_text(ui.get_crash_report().as_str()).is_ok());
+    });
+    ui.on_crash_open_issue(|| {
+        let _ = rpm_win::system::open_url(crate::crash::ISSUE_URL);
+    });
+    let w = ui.as_weak();
+    ui.on_crash_close(move || {
+        let Some(ui) = w.upgrade() else { return };
+        ui.set_show_crash(false);
+        ui.set_crash_copied(false);
+    });
+    let w = ui.as_weak();
+    ui.on_crash_show(move || {
+        let Some(ui) = w.upgrade() else { return };
+        if let Some((_, text)) = crate::crash::newest(&crate::data_dir()) {
+            ui.set_crash_report(text.into());
+            ui.set_crash_copied(false);
+            ui.set_show_crash(true);
+        }
+    });
+    let w = ui.as_weak();
     ui.on_auto_update_changed(move |on| {
         with(|m| {
             m.updates.settings.auto_check = on;
@@ -2737,6 +2792,14 @@ pub fn run() -> ExitCode {
         return ExitCode::FAILURE;
     }
     reload(&ui);
+    // the app closed unexpectedly last time: offer the report it saved, once
+    let data = crate::data_dir();
+    ui.set_has_crash(crate::crash::newest(&data).is_some());
+    if let Some((name, text)) = crate::crash::unseen(&data) {
+        ui.set_crash_report(text.into());
+        ui.set_show_crash(true);
+        crate::crash::mark_shown(&data, &name);
+    }
     if with(|m| m.updates.settings.due(update::now())) {
         check_update(&ui, false);
     }

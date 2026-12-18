@@ -58,8 +58,13 @@ pub fn load_in(data: &Path, name: &str) -> Option<Saved> {
 /// Keep the newest `keep` files of a folder that this program writes (by name: they start with
 /// the date), and delete the rest.
 pub(crate) fn prune(dir: &Path, keep: usize) {
+    prune_matching(dir, "", keep)
+}
+
+/// `prune`, counting only the files whose names start with `prefix` (the others stay).
+pub(crate) fn prune_matching(dir: &Path, prefix: &str, keep: usize) {
     let Ok(rd) = std::fs::read_dir(dir) else { return };
-    let mut names: Vec<String> = rd.filter_map(|e| e.ok()).filter_map(|e| e.file_name().into_string().ok()).collect();
+    let mut names: Vec<String> = rd.filter_map(|e| e.ok()).filter_map(|e| e.file_name().into_string().ok()).filter(|n| n.starts_with(prefix)).collect();
     if names.len() <= keep {
         return;
     }
@@ -88,7 +93,7 @@ pub fn mismatch(s: &Saved, disks: &[Disk]) -> Option<String> {
 }
 
 pub fn restore_op(s: &Saved) -> Op {
-    Op::RestoreTable { disk: s.table.disk, size: s.table.size, layout: s.table.layout.clone() }
+    Op::RestoreTable { disk: s.table.disk, size: s.table.size, layout: s.table.layout.clone(), letters: s.table.letters.clone() }
 }
 
 #[cfg(test)]
@@ -132,10 +137,16 @@ mod tests {
                 partitions: 1,
                 layout: "AAAA".into(),
                 head: String::new(),
+                letters: vec![(1 << 20, 'Y')],
             },
         };
         let back: Saved = serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
         assert_eq!(back, s);
-        assert!(matches!(restore_op(&s), Op::RestoreTable { disk: 2, size, .. } if size == 1 << 30));
+        assert!(matches!(restore_op(&s), Op::RestoreTable { disk: 2, size, ref letters, .. } if size == 1 << 30 && letters == &[(1 << 20, 'Y')]));
+        // a table saved before letters were kept still reads
+        let mut old = serde_json::to_value(&s).unwrap();
+        old.as_object_mut().unwrap().remove("letters");
+        let old: Saved = serde_json::from_value(old).unwrap();
+        assert!(old.table.letters.is_empty());
     }
 }

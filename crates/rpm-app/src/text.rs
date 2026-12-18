@@ -247,8 +247,8 @@ pub fn op_note(op: &Op) -> &'static str {
             "Windows writes its boot files and boot menu again to the boot partition, from the running Windows."
         ),
         Op::RestoreTable { .. } => l!(
-            "يُكتب الجدول المحفوظ مكان الجدول الحالي، ولا يُمسّ أي قطاع من الأقسام: تعود الأقسام إلى حيث كانت يوم حُفظ. ما أُنشئ أو نُقل بعدها يضيع أثره من الجدول. يُحفظ الجدول الحالي أولًا، فيمكن التراجع.",
-            "The saved table replaces the current one and no sector of any partition is touched: partitions point back to where they were when it was saved. Partitions made or moved since then drop out of the table. The current table is saved first, so this can be undone."
+            "يُكتب الجدول المحفوظ مكان الجدول الحالي، ولا يُمسّ أي قطاع من الأقسام: تعود الأقسام إلى حيث كانت يوم حُفظ، بحروفها إن كانت متاحة. ما أُنشئ أو نُقل بعدها يضيع أثره من الجدول. يُحفظ الجدول الحالي أولًا، فيمكن التراجع.",
+            "The saved table replaces the current one and no sector of any partition is touched: partitions point back to where they were when it was saved, with their drive letters if those are free. Partitions made or moved since then drop out of the table. The current table is saved first, so this can be undone."
         ),
         Op::SaveImage { .. } => l!(
             "تُنسخ الأقسام إلى ملف صورة VHDX، ولا يتغير شيء على القرص. الأقسام المستعملة تُقرأ من نسخة ظل، ومن NTFS تُنسخ المساحة المستعملة فقط. يفتح Windows الملف كقرص بالنقر عليه مرتين، فتُستعرض ملفاته.",
@@ -363,6 +363,11 @@ pub fn op_result(op: &Op, note: &str) -> String {
             "The partition moved, but Windows didn't register its recovery tools again. Run “reagentc /enable” as administrator."
         )
         .into(),
+        (Op::RestoreTable { .. }, n) if n.starts_with("letters:") => lf!(
+            "عاد الجدول، لكن هذه الحروف مستعملة الآن فأعطى Windows الأقسام حروفًا أخرى: {}",
+            "The table is back, but these drive letters are in use now, so Windows gave the partitions others: {}",
+            ltr(&n[8..])
+        ),
         (Op::RepairBoot, "boot") => l!("كُتبت ملفات الإقلاع من جديد.", "The boot files were written again.").into(),
         _ => String::new(),
     }
