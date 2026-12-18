@@ -382,18 +382,33 @@ fn read_png(path: &Path) -> Option<(u32, u32, Vec<u8>)> {
 }
 
 /// How many pixels differ visibly, and an image that marks them in red over a faded copy.
+/// Pixels that changed, and the screen with them marked in red. A pixel counts only when the
+/// other image has nothing like it within one pixel either way: Slint's glyph cache can place a
+/// word a pixel off from one run to the next, while anything a change moves goes further.
 fn compare(w: u32, h: u32, approved: &[u8], now: &[u8]) -> (usize, Vec<u8>) {
+    let (w, h) = (w as usize, h as usize);
+    let px = |img: &[u8], x: usize, y: usize| -> [u8; 3] {
+        let i = (y * w + x) * 3;
+        [img[i], img[i + 1], img[i + 2]]
+    };
+    let close = |a: [u8; 3], b: [u8; 3]| a.iter().zip(b).all(|(x, y)| x.abs_diff(y) <= 24);
+    // `img` has a pixel like `c` at (x, y) or next to it
+    let near = |img: &[u8], c: [u8; 3], x: usize, y: usize| {
+        (y.saturating_sub(1)..=(y + 1).min(h - 1)).any(|yy| (x.saturating_sub(1)..=(x + 1).min(w - 1)).any(|xx| close(px(img, xx, yy), c)))
+    };
     let mut differ = 0;
     let mut marked = Vec::with_capacity(now.len());
-    for (a, b) in approved.as_chunks::<3>().0.iter().zip(now.as_chunks::<3>().0) {
-        if a.iter().zip(b).any(|(x, y)| x.abs_diff(*y) > 24) {
-            differ += 1;
-            marked.extend_from_slice(&[255, 0, 0]);
-        } else {
-            marked.extend(b.iter().map(|c| 255 - (255 - c) / 4));
+    for y in 0..h {
+        for x in 0..w {
+            let (a, b) = (px(approved, x, y), px(now, x, y));
+            if !close(a, b) && (!near(approved, b, x, y) || !near(now, a, x, y)) {
+                differ += 1;
+                marked.extend_from_slice(&[255, 0, 0]);
+            } else {
+                marked.extend(b.iter().map(|c| 255 - (255 - c) / 4));
+            }
         }
     }
-    let _ = (w, h);
     (differ, marked)
 }
 
