@@ -8,6 +8,7 @@
 //! in-process. Long operations (moving, copying, cloning) report how far they are in a small
 //! progress file next to the result file, which the window reads while it waits.
 
+use rpm_core::model::Style;
 use rpm_core::ops::{self, Op};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -25,6 +26,12 @@ pub struct Outcome {
     /// What each completed operation reported (a check's verdict), by position; often empty.
     #[serde(default)]
     pub notes: Vec<String>,
+    /// The log file's name in the data folder's logs (empty when it could not be written).
+    #[serde(default)]
+    pub log: String,
+    /// The partition tables saved before the first change (file names in the tables folder).
+    #[serde(default)]
+    pub tables: Vec<String>,
 }
 
 /// Where a plan is: the operation running, and for one that copies data, bytes done of all.
@@ -35,21 +42,109 @@ pub struct Step {
     pub total: u64,
 }
 
-/// Re-read the disks, check the plan against them, then run it.
-pub fn run_plan(plan: &[Op], report: &mut dyn FnMut(Step)) -> Outcome {
+/// How many apply logs are kept (the oldest go first).
+const KEEP_LOGS: usize = 200;
+
+/// Re-read the disks, check the plan against them, save the partition tables it may change,
+/// then run it. Every step goes to a log in `data`\logs, `data` being the data folder of the
+/// user who asked (the helper may run as another administrator account).
+pub fn run_plan(plan: &[Op], report: &mut dyn FnMut(Step), data: &Path) -> Outcome {
+    let logs = data.join("logs");
+    let name = format!("apply-{}-{}.log", rpm_win::log::file_stamp(), std::process::id());
+    let log = match rpm_win::log::open(&logs.join(&name)) {
+        Ok(()) => {
+            crate::tables::prune(&logs, KEEP_LOGS);
+            name
+        }
+        Err(_) => String::new(),
+    };
+    rpm_win::raw::set_journal_dir(Some(&data.join("journal")));
+    let outcome = run_logged(plan, report, data);
+    rpm_win::log::close();
+    Outcome { log, ..outcome }
+}
+
+fn run_logged(plan: &[Op], report: &mut dyn FnMut(Step), data: &Path) -> Outcome {
+    use rpm_win::log::line;
+    line(&format!("Rust Partition Manager {}: applying {} operation(s)", env!("CARGO_PKG_VERSION"), plan.len()));
+    line(&format!("{}; administrator: {}", rpm_win::log::windows_version(), rpm_win::system::is_elevated()));
+    for (i, op) in plan.iter().enumerate() {
+        line(&format!("plan {}: {}", i + 1, serde_json::to_string(op).unwrap_or_default()));
+    }
     let (disks, elsewhere) = rpm_win::disks::read();
+    line(&format!("disks before:\n{}", describe(&disks)));
     if let Err((i, e)) = ops::simulate(&disks, &elsewhere, plan) {
-        return Outcome { done: 0, failed: Some((i, crate::text::op_error(&e))), stale: true, notes: vec![] };
+        line(&format!("operation {} no longer fits the disks ({e:?}); nothing was changed", i + 1));
+        return Outcome { failed: Some((i, crate::text::op_error(&e))), stale: true, ..Default::default() };
+    }
+    let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let mut tables = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for (i, n) in plan.iter().enumerate().flat_map(|(i, op)| op.changed_disks().into_iter().map(move |n| (i, n))) {
+        if !seen.insert(n) {
+            continue;
+        }
+        if disks.iter().find(|d| d.number == n).is_none_or(|d| d.style == Style::Raw) {
+            line(&format!("disk {n} has no partition table to save"));
+            continue;
+        }
+        match crate::tables::save(data, n, at) {
+            Ok(name) => {
+                line(&format!("saved the partition table of disk {n} as tables\\{name}"));
+                tables.push(name);
+            }
+            Err(e) => {
+                line(&format!("the partition table of disk {n} could not be saved ({e}); nothing was changed"));
+                let why = lf!("تعذّر حفظ جدول أقسام القرص {} أولًا: {}", "The partition table of disk {} couldn't be saved first: {}", n, e);
+                return Outcome { failed: Some((i, why)), stale: true, tables, ..Default::default() };
+            }
+        }
     }
     let mut notes = Vec::new();
     for (i, op) in plan.iter().enumerate() {
+        line(&format!("operation {} of {} started", i + 1, plan.len()));
         report(Step { op: i, done: 0, total: 0 });
-        match rpm_win::storage::execute(op, &mut |done, total| report(Step { op: i, done, total })) {
-            Ok(note) => notes.push(note),
-            Err(e) => return Outcome { done: i, failed: Some((i, e)), stale: false, notes },
+        let started = std::time::Instant::now();
+        let result = rpm_win::storage::execute(op, &mut |done, total| report(Step { op: i, done, total }));
+        let secs = started.elapsed().as_secs_f64();
+        match result {
+            Ok(note) => {
+                line(&format!("operation {} done in {secs:.1} s{}", i + 1, if note.is_empty() { String::new() } else { format!(": {note}") }));
+                notes.push(note);
+            }
+            Err(e) => {
+                line(&format!("operation {} FAILED after {secs:.1} s: {e}", i + 1));
+                line(&format!("disks after:\n{}", describe(&rpm_win::disks::read().0)));
+                return Outcome { done: i, failed: Some((i, e)), notes, tables, ..Default::default() };
+            }
         }
     }
-    Outcome { done: plan.len(), failed: None, stale: false, notes }
+    line(&format!("all done; disks after:\n{}", describe(&rpm_win::disks::read().0)));
+    Outcome { done: plan.len(), notes, tables, ..Default::default() }
+}
+
+/// The disks in a few lines each, for the log (no serial numbers).
+fn describe(disks: &[rpm_core::model::Disk]) -> String {
+    let mut out = String::new();
+    for d in disks {
+        out.push_str(&format!("disk {}: {}, {} bytes, {:?}, usable {}..{}\n", d.number, d.model, d.size, d.style, d.usable_start, d.usable_end));
+        for p in &d.partitions {
+            let v = p.volume.as_ref();
+            out.push_str(&format!(
+                "  #{} at {} size {} {:?} {}{}{}{}{}\n",
+                p.number,
+                p.offset,
+                p.size,
+                p.kind,
+                p.type_code,
+                v.and_then(|v| v.letter).map(|l| format!(" {l}:")).unwrap_or_default(),
+                v.map(|v| format!(" {:?}", v.fs)).unwrap_or_default(),
+                if v.is_some_and(|v| v.windows) { " (Windows)" } else { "" },
+                if v.is_some_and(|v| v.encrypted) { " (BitLocker)" } else { "" },
+            ));
+        }
+    }
+    out
 }
 
 /// The progress file that goes with a result file.
@@ -111,7 +206,7 @@ pub fn apply(plan: &[Op], result: &Path) -> Result<Outcome, String> {
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let progress = progress_path(result);
     if rpm_win::system::is_elevated() {
-        let outcome = run_plan(plan, &mut progress_writer(progress.clone()));
+        let outcome = run_plan(plan, &mut progress_writer(progress.clone()), &crate::data_dir());
         let _ = std::fs::remove_file(&progress);
         return Ok(outcome);
     }
@@ -132,7 +227,7 @@ pub fn apply(plan: &[Op], result: &Path) -> Result<Outcome, String> {
     match outcome {
         Some(o) => Ok(o),
         // The helper ran as another administrator account (its data folder differs), or crashed.
-        None if code == 0 => Ok(Outcome { done: plan.len(), failed: None, stale: false, notes: vec![] }),
+        None if code == 0 => Ok(Outcome { done: plan.len(), ..Default::default() }),
         None => Err(lf!("انتهى المساعد برمز {} دون تقرير. حدّث القائمة لترى حالة الأقراص.", "The helper ended with code {} without a report. Refresh to see the disks' state.", code)),
     }
 }
@@ -153,7 +248,9 @@ pub fn helper(args: &[String]) -> ExitCode {
     if plan.is_empty() || plan.len() > 64 {
         return ExitCode::from(4);
     }
-    let outcome = run_plan(&plan, &mut progress_writer(progress_path(&result)));
+    // the folder that holds results\ is the asking user's data folder
+    let Some(data) = result.parent().and_then(Path::parent) else { return ExitCode::from(4) };
+    let outcome = run_plan(&plan, &mut progress_writer(progress_path(&result)), data);
     if let Ok(b) = serde_json::to_vec(&outcome) {
         let _ = std::fs::write(&result, b);
     }
@@ -174,10 +271,22 @@ pub struct Entry {
     pub note: String,
 }
 
+/// Where a session's log and saved tables are, in the data folder.
+pub fn log_path(name: &str) -> Option<PathBuf> {
+    let ok = name.starts_with("apply-") && name.ends_with(".log") && !name.contains(['/', '\\', ':']);
+    ok.then(|| crate::data_dir().join("logs").join(name))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Session {
     pub at: u64,
     pub entries: Vec<Entry>,
+    /// The apply log's file name (see `log_path`).
+    #[serde(default)]
+    pub log: String,
+    /// The partition tables saved before it (see `tables::load`).
+    #[serde(default)]
+    pub tables: Vec<String>,
 }
 
 fn history_path() -> PathBuf {
@@ -232,7 +341,7 @@ mod tests {
 
     #[test]
     fn outcomes_round_trip() {
-        let o = Outcome { done: 1, failed: Some((1, "x".into())), stale: false, notes: vec!["clean".into()] };
+        let o = Outcome { done: 1, failed: Some((1, "x".into())), notes: vec!["clean".into()], ..Default::default() };
         let b = serde_json::to_vec(&o).unwrap();
         let back: Outcome = serde_json::from_slice(&b).unwrap();
         assert_eq!(back.failed, Some((1, "x".into())));

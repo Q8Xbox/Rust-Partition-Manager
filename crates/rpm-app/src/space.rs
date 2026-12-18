@@ -58,17 +58,17 @@ impl Top {
     fn offer(&mut self, size: u64, path: impl FnOnce() -> PathBuf) {
         if self.0.len() < LARGEST {
             self.0.push((size, path()));
-            self.0.sort_by(|a, b| b.0.cmp(&a.0));
+            self.0.sort_by_key(|x| std::cmp::Reverse(x.0));
         } else if size > self.0.last().map_or(0, |l| l.0) {
             self.0.pop();
             self.0.push((size, path()));
-            self.0.sort_by(|a, b| b.0.cmp(&a.0));
+            self.0.sort_by_key(|x| std::cmp::Reverse(x.0));
         }
     }
 }
 
 fn finish(node: &mut Node) {
-    node.dirs.sort_by(|a, b| b.size.cmp(&a.size));
+    node.dirs.sort_by_key(|d| std::cmp::Reverse(d.size));
     let drop_from = if node.size < TINY { 0 } else { KEEP.min(node.dirs.len()) };
     for d in node.dirs.drain(drop_from..) {
         node.rest += d.size;
@@ -174,7 +174,7 @@ pub fn scan(root: &Path, progress: &Progress) -> Scan {
     root_node.size += root_node.own;
     root_node.files += root_node.own_files;
     // The root keeps its subfolders whatever its size.
-    root_node.dirs.sort_by(|a, b| b.size.cmp(&a.size));
+    root_node.dirs.sort_by_key(|d| std::cmp::Reverse(d.size));
     for t in tops.into_inner().unwrap_or_default() {
         for (size, path) in t.0 {
             top.offer(size, || path);

@@ -19,6 +19,21 @@ fn powershell() -> std::path::PathBuf {
 /// Run a script with no window and return its standard output; standard error becomes the error.
 /// The script travels as -EncodedCommand (UTF-16LE base64), so no quoting can break it.
 pub fn run(script: &str) -> Result<String, String> {
+    let started = std::time::Instant::now();
+    crate::log::line(&format!("PowerShell:\n{script}"));
+    let result = run_inner(script);
+    let secs = started.elapsed().as_secs_f64();
+    match &result {
+        Ok(out) => {
+            crate::log::output("output", out);
+            crate::log::line(&format!("PowerShell finished in {secs:.1} s"));
+        }
+        Err(e) => crate::log::line(&format!("PowerShell failed after {secs:.1} s: {e}")),
+    }
+    result
+}
+
+fn run_inner(script: &str) -> Result<String, String> {
     let utf16: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
     let mut child = Command::new(powershell())
         .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", &base64(&utf16)])

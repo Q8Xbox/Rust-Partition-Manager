@@ -2,6 +2,7 @@
 //!
 //! - `disks`   read partition tables, devices and volumes (no administrator rights needed)
 //! - `raw`     the disk engine: move, copy, clone, recover, convert keeping data (administrator)
+//! - `log`     the apply log: commands, times and errors, for support
 //! - `recover` find partitions whose table entry was lost (administrator)
 //! - `storage` run Storage-module scripts: changes, supported sizes, disk health
 //! - `system`  elevation, accent colour, icon font, title bar, browser
@@ -10,6 +11,7 @@
 //! - `win11`   what Windows 11 asks of this PC (firmware, Secure Boot, TPM, processor)
 
 pub mod disks;
+pub mod log;
 pub mod raw;
 pub mod recover;
 pub mod storage;

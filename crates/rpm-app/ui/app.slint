@@ -113,6 +113,7 @@ export struct PartRow {
     can-move: bool,
     can-copy: bool,
     can-merge: bool,
+    can-image: bool,
 }
 export struct DiskView { key: string, number: int, glyph: string, title: string, sub: string, size: string, tags: [TagItem], segs: [Seg], rows: [PartRow], raw: bool, staged: bool, note: string, can-convert: bool, convert-text: string, can-clone: bool }
 // a lost partition found by the search
@@ -120,9 +121,10 @@ export struct FoundRow { index: int, title: string, sub: string }
 // tone: 0 unknown, 1 healthy, 2 warning, 3 unhealthy
 export struct HealthView { glyph: string, title: string, sub: string, tone: int, status: string, lines: [InfoLine], note: string }
 export struct PlanItem { index: int, title: string, note: string, danger: bool }
-export struct HistItem { title: string, when: string, lines: [TagItem] }
 // a drive (space analysis) or a disk (surface test) to choose
 export struct VolChip { key: string, label: string, sub: string }
+// log: the apply log can be opened; tables: saved partition tables (key: file name)
+export struct HistItem { index: int, title: string, when: string, lines: [TagItem], log: bool, tables: [VolChip] }
 // kind: 0 folder, 1 the folder's own files, 2 smaller folders summed
 export struct SpaceRow { index: int, kind: int, name: string, sub: string, size: string, share: float, can-open: bool }
 export struct SpaceFile { index: int, name: string, folder: string, size: string }
@@ -689,11 +691,12 @@ component PartRowView inherits Rectangle {
             if root.r.can-check: Btn { layout-order: L.en ? 5 : 0; kind: 2; text: L.en ? "Check and repair" : "فحص وإصلاح"; icon: "\u{E9D5}"; enabled: !root.busy; clicked => { root.action("check"); } }
         }
         // where the partition is: move it, copy it, take the next one into it
-        if root.selected && (root.r.can-move || root.r.can-copy || root.r.can-merge): HorizontalLayout {
+        if root.selected && (root.r.can-move || root.r.can-copy || root.r.can-merge || root.r.can-image): HorizontalLayout {
             spacing: 6px;
             padding-right: L.en ? 0px : 26px;
             padding-left: L.en ? 26px : 0px;
             Rectangle { layout-order: L.en ? 20 : 0; horizontal-stretch: 1; }
+            if root.r.can-image: Btn { layout-order: L.en ? 8 : 0; kind: 2; text: L.en ? "Save to an image" : "حفظ في صورة"; icon: "\u{E74E}"; enabled: !root.busy; clicked => { root.action("image"); } }
             if root.r.can-merge: Btn { layout-order: L.en ? 7 : 0; kind: 2; text: L.en ? "Merge the next one into it" : "دمج التالي فيه"; icon: "\u{E71B}"; enabled: !root.busy; clicked => { root.action("merge"); } }
             if root.r.can-copy: Btn { layout-order: L.en ? 6 : 0; kind: 2; text: L.en ? "Copy" : "نسخ"; icon: "\u{E8C8}"; enabled: !root.busy; clicked => { root.action("copy"); } }
             if root.r.can-move: Btn { layout-order: L.en ? 5 : 0; kind: 2; text: L.en ? "Move" : "نقل"; icon: "\u{E7C2}"; enabled: !root.busy; clicked => { root.action("move"); } }
@@ -728,6 +731,7 @@ component DiskCard inherits Card {
                     if !root.d.raw: Btn { kind: 2; text: L.en ? "Surface test" : "فحص السطح"; icon: "\u{E9D9}"; clicked => { root.disk-action("surface", root.d.number); } }
                     if root.d.can-convert: Btn { layout-order: L.en ? -1 : 0; kind: 2; text: root.d.convert-text; icon: "\u{E8AB}"; enabled: !root.busy; clicked => { root.disk-action("convert-style", root.d.number); } }
                     if root.d.can-clone: Btn { layout-order: L.en ? -2 : 0; kind: 2; text: L.en ? "Clone" : "استنساخ"; icon: "\u{E8C8}"; enabled: !root.busy; clicked => { root.disk-action("clone", root.d.number); } }
+                    if !root.d.raw: Btn { layout-order: L.en ? -3 : 0; kind: 2; text: L.en ? "Save to an image" : "حفظ في صورة"; icon: "\u{E74E}"; enabled: !root.busy; clicked => { root.disk-action("image", root.d.number); } }
                 }
             }
             Rectangle { layout-order: L.en ? -1 : 0; horizontal-stretch: 1; }
@@ -1131,12 +1135,13 @@ component Tray inherits Rectangle {
     callback review();
     callback discard();
     callback dismiss();
+    callback resume();
 
     height: 68px;
     border-radius: 8px;
     background: Theme.card;
     border-width: 1px;
-    border-color: mode == 1 ? Theme.staged.with-alpha(0.55) : mode == 4 ? Theme.danger.with-alpha(0.5) : Theme.card-stroke;
+    border-color: mode == 1 || mode == 5 ? Theme.staged.with-alpha(0.55) : mode == 4 ? Theme.danger.with-alpha(0.5) : Theme.card-stroke;
     drop-shadow-blur: 28px;
     drop-shadow-offset-y: 8px;
     drop-shadow-color: Theme.shadow;
@@ -1148,7 +1153,8 @@ component Tray inherits Rectangle {
         if root.mode == 1: VerticalLayout { alignment: center; Btn { kind: 2; text: L.en ? "Discard" : "إلغاء الكل"; clicked => { root.discard(); } } }
         if root.mode == 1: VerticalLayout { layout-order: L.en ? -1 : 0; alignment: center; Btn { kind: 1; text: L.en ? "Review" : "مراجعة"; clicked => { root.review(); } } }
         if root.mode == 1: VerticalLayout { layout-order: L.en ? -2 : 0; alignment: center; Btn { kind: 0; text: L.en ? "Apply changes" : "تطبيق التغييرات"; icon: "\u{E73E}"; clicked => { root.review(); } } }
-        if root.mode >= 3: VerticalLayout { layout-order: L.en ? -3 : 0; alignment: center; Btn { kind: 2; text: L.en ? "Close" : "إغلاق"; clicked => { root.dismiss(); } } }
+        if root.mode == 3 || root.mode == 4: VerticalLayout { layout-order: L.en ? -3 : 0; alignment: center; Btn { kind: 2; text: L.en ? "Close" : "إغلاق"; clicked => { root.dismiss(); } } }
+        if root.mode == 5: VerticalLayout { layout-order: L.en ? -3 : 0; alignment: center; Btn { kind: 0; text: L.en ? "Finish the move" : "إكمال النقل"; icon: "\u{E768}"; clicked => { root.resume(); } } }
         Rectangle { layout-order: L.en ? -5 : 0; horizontal-stretch: 1; }
         VerticalLayout { layout-order: L.en ? -6 : 0;
             alignment: center;
@@ -1162,6 +1168,7 @@ component Tray inherits Rectangle {
             if root.mode == 2: Rectangle { width: 36px; height: 36px; Spinner { width: 24px; height: 24px; indeterminate: true; } }
             if root.mode == 3: GlyphTile { glyph: "\u{E73E}"; tone: Theme.success; wash: Theme.success-wash; }
             if root.mode == 4: GlyphTile { glyph: "\u{E783}"; tone: Theme.danger; wash: Theme.danger-wash; }
+            if root.mode == 5: GlyphTile { glyph: "\u{E7BA}"; tone: Theme.staged; wash: Theme.staged-wash; }
         }
     }
 }
@@ -1428,6 +1435,10 @@ export component AppWindow inherits Window {
     callback recover-stop();
     callback recover-restore(int);
     callback repair-boot();
+    callback history-log(int);
+    callback resume-move();
+    callback restore-image();
+    callback history-restore(string);
     callback refresh();
     callback open-diskmgmt();
     callback apply();
@@ -1840,6 +1851,30 @@ export component AppWindow inherits Window {
                             }
                         }
 
+                        SectionHeading { text: L.en ? "Image files" : "ملفات الصور"; }
+                        Card {
+                            HorizontalLayout {
+                                padding: 18px;
+                                spacing: 14px;
+                                VerticalLayout { alignment: center; Btn { kind: 1; text: L.en ? "Restore an image" : "استعادة صورة"; icon: "\u{E777}"; enabled: !root.busy; clicked => { root.restore-image(); } } }
+                                VerticalLayout { layout-order: L.en ? -1 : 0;
+                                    horizontal-stretch: 1;
+                                    alignment: center;
+                                    spacing: 2px;
+                                    Text { text: L.en ? "Put a saved VHDX image back on a disk" : "إعادة صورة VHDX محفوظة إلى قرص"; color: Theme.ink; font-weight: 600; horizontal-alignment: Theme.start; wrap: word-wrap; }
+                                    Text {
+                                        text: L.en ? "Save a disk or a partition with “Save to an image” on the Disks page. Windows opens an image as a disk when you double-click it, so single files can be taken out of it too."
+                                                   : "احفظ قرصًا أو قسمًا بزر «حفظ في صورة» في صفحة الأقراص. يفتح Windows الصورة كقرص بالنقر عليها مرتين، فيمكن أخذ ملفات منها أيضًا.";
+                                        color: Theme.muted;
+                                        font-size: Theme.fs-caption;
+                                        horizontal-alignment: Theme.start;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                                VerticalLayout { layout-order: L.en ? -2 : 0; alignment: center; GlyphTile { glyph: "\u{E74E}"; } }
+                            }
+                        }
+
                         SectionHeading { text: L.en ? "Windows won't start?" : "لا يبدأ Windows؟"; }
                         Card {
                             HorizontalLayout {
@@ -1892,6 +1927,25 @@ export component AppWindow inherits Window {
                                         alignment: center;
                                         Icon { width: 14px; text: l.tone == 4 ? "\u{E73E}" : l.tone == 3 ? "\u{E711}" : "\u{E738}"; font-size: 11px; color: l.tone == 4 ? Theme.success : l.tone == 3 ? Theme.danger : Theme.faint; }
                                     }
+                                }
+                                if h.log || h.tables.length > 0: HorizontalLayout {
+                                    padding-top: 6px;
+                                    spacing: 8px;
+                                    if !L.en: Rectangle { horizontal-stretch: 1; }
+                                    for t in h.tables: Btn {
+                                        kind: 2;
+                                        text: L.en ? "Restore " + t.label + "'s table" : "استعادة جدول " + t.label;
+                                        icon: "\u{E777}";
+                                        clicked => { root.history-restore(t.key); }
+                                    }
+                                    if h.log: Btn {
+                                        layout-order: L.en ? -1 : 0;
+                                        kind: 2;
+                                        text: L.en ? "Open the log" : "فتح السجل التفصيلي";
+                                        icon: "\u{E9F9}";
+                                        clicked => { root.history-log(h.index); }
+                                    }
+                                    if L.en: Rectangle { horizontal-stretch: 1; }
                                 }
                             }
                         }
@@ -2060,6 +2114,7 @@ export component AppWindow inherits Window {
                 review => { root.show-review = true; }
                 discard => { root.discard(); }
                 dismiss => { root.dismiss(); }
+                resume => { root.resume-move(); }
             }
         }
 

@@ -13,6 +13,7 @@
 mod lang;
 
 mod apply;
+mod tables;
 mod cli;
 mod space;
 mod recover;
@@ -20,6 +21,8 @@ mod surface;
 mod text;
 mod ui;
 mod update;
+#[cfg(test)]
+mod vhdx_tests;
 
 use std::process::ExitCode;
 

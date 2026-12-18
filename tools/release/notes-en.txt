@@ -1,1 +1,6 @@
-Version 0.2.2: updates are now signed with the program's own certificate only, so "Check for updates" works as usual again.
+Save a disk or a partition to a VHDX image file and restore it; Windows opens an image as a disk, so single files can be taken out.
+Partition tables are saved before every apply, and History offers "Restore table".
+A detailed log of every apply (commands, times, errors), opened from History, to attach when asking for support.
+A move goes on from where it stopped after a power cut or an error; the partition stays hidden from Windows until it is complete.
+BitLocker-encrypted partitions are never moved or copied sector by sector, with a message that says why.
+Fix: a new, blank disk now shows as not initialized and can be initialized.

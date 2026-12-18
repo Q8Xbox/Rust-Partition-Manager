@@ -42,6 +42,15 @@ pub fn ops_count(n: usize) -> String {
     crate::lang::count(n, ["عملية واحدة", "عمليتان", "عمليات", "عملية"], ["operation", "operations"])
 }
 
+/// The last part of a path, for titles.
+pub fn file_name(path: &str) -> &str {
+    path.rsplit('\\').next().unwrap_or(path)
+}
+
+pub fn parts_count(n: usize) -> String {
+    crate::lang::count(n, ["قسم واحد", "قسمان", "أقسام", "قسمًا"], ["partition", "partitions"])
+}
+
 pub fn disks_count(n: usize) -> String {
     crate::lang::count(n, ["قرص واحد", "قرصان", "أقراص", "قرصًا"], ["disk", "disks"])
 }
@@ -173,6 +182,11 @@ pub fn op_title(disks: &[Disk], op: &Op) -> String {
         }
         Op::Merge { keep, gone, .. } => lf!("دمج {} في {}", "Merge {} into {}", name(gone.disk, gone.offset), name(keep.disk, keep.offset)),
         Op::RepairBoot => l!("إصلاح ملفات إقلاع Windows", "Repair Windows' boot files").into(),
+        Op::RestoreTable { disk, .. } => lf!("استعادة جدول أقسام القرص {}", "Restore the partition table of disk {}", disk),
+        Op::ResumeMove { disk, size: s, .. } => lf!("إكمال نقل قسم {} على القرص {}", "Finish moving the {} partition on disk {}", size(*s), disk),
+        Op::SaveImage { disk, part: None, path } => lf!("حفظ القرص {} في الصورة {}", "Save disk {} to the image {}", disk, ltr(file_name(path))),
+        Op::SaveImage { part: Some(at), path, .. } => lf!("حفظ {} في الصورة {}", "Save {} to the image {}", name(at.disk, at.offset), ltr(file_name(path))),
+        Op::RestoreImage { path, disk, .. } => lf!("استعادة الصورة {} على القرص {}", "Restore the image {} onto disk {}", ltr(file_name(path)), disk),
     }
 }
 
@@ -232,6 +246,22 @@ pub fn op_note(op: &Op) -> &'static str {
             "يكتب Windows ملفات الإقلاع وقائمته من جديد في قسم الإقلاع، من نسخة Windows العاملة.",
             "Windows writes its boot files and boot menu again to the boot partition, from the running Windows."
         ),
+        Op::RestoreTable { .. } => l!(
+            "يُكتب الجدول المحفوظ مكان الجدول الحالي، ولا يُمسّ أي قطاع من الأقسام: تعود الأقسام إلى حيث كانت يوم حُفظ. ما أُنشئ أو نُقل بعدها يضيع أثره من الجدول. يُحفظ الجدول الحالي أولًا، فيمكن التراجع.",
+            "The saved table replaces the current one and no sector of any partition is touched: partitions point back to where they were when it was saved. Partitions made or moved since then drop out of the table. The current table is saved first, so this can be undone."
+        ),
+        Op::SaveImage { .. } => l!(
+            "تُنسخ الأقسام إلى ملف صورة VHDX، ولا يتغير شيء على القرص. الأقسام المستعملة تُقرأ من نسخة ظل، ومن NTFS تُنسخ المساحة المستعملة فقط. يفتح Windows الملف كقرص بالنقر عليه مرتين، فتُستعرض ملفاته.",
+            "The partitions are copied to a VHDX image file and nothing on the disk changes. Partitions in use are read from a shadow copy, and on NTFS only the space in use is copied. Windows opens the file as a disk when you double-click it, so its files can be browsed."
+        ),
+        Op::RestoreImage { .. } => l!(
+            "يُمسح كل ما على القرص ويُكتب مكانه ما في الصورة، بهوية الأقراص المحفوظة فيها. يُحفظ جدول الأقسام الحالي أولًا.",
+            "Everything on the disk is erased and replaced with what the image holds, with the disk identity saved in it. The current partition table is saved first."
+        ),
+        Op::ResumeMove { .. } => l!(
+            "يُكمل النقل من حيث توقف بحسب سجل تقدّمه، ثم يُكتب الجدول. يبقى القسم مخفيًا عن Windows حتى يكتمل النقل، فلا تُقرأ ملفاته قبل ذلك.",
+            "The move goes on from where its progress journal says it stopped, then the table is written. The partition stays hidden from Windows until the move is complete, so its files can't be opened before then."
+        ),
     }
 }
 
@@ -279,6 +309,31 @@ pub fn op_error(e: &OpError) -> String {
             size(*n)
         ),
         OpError::BadFolder => l!("اسم المجلد فارغ أو فيه رموز لا يقبلها Windows.", "The folder name is empty or has characters Windows doesn't accept.").into(),
+        OpError::BadTable => l!(
+            "الجدول المحفوظ تالف أو لا يناسب هذا القرص.",
+            "The saved table is damaged or doesn't fit this disk."
+        )
+        .into(),
+        OpError::BadImagePath => l!(
+            "اختر ملف صورة بامتداد ‎.vhdx‎ على محرك له حرف.",
+            "Choose an image file ending in .vhdx on a drive with a letter."
+        )
+        .into(),
+        OpError::ImageOnSource => l!(
+            "لا يوضع ملف الصورة على ما يُحفظ فيها، ولا على القرص الذي تُستعاد إليه.",
+            "The image file can't sit on what it saves, or on the disk it is restored to."
+        )
+        .into(),
+        OpError::NoSpaceForImage(n) => lf!(
+            "لا تتسع مساحة المحرك الفارغة للصورة: تحتاج نحو {}.",
+            "The drive hasn't enough free space for the image: it needs about {}.",
+            size(*n)
+        ),
+        OpError::Encrypted => l!(
+            "هذا القسم مشفّر بـ BitLocker، فلا تُنسخ قطاعاته كما هي. أوقف BitLocker له أولًا (لوحة التحكم، تشفير محرك BitLocker)، ثم أعد المحاولة.",
+            "This partition is encrypted with BitLocker, so its sectors aren't copied as they are. Turn BitLocker off for it first (Control Panel, BitLocker Drive Encryption), then try again."
+        )
+        .into(),
     }
 }
 

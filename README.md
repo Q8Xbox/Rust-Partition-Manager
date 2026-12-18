@@ -63,6 +63,15 @@ away. Light and dark themes follow the system.
 - **Find and bring back deleted partitions**: quick or deep search for NTFS, exFAT and FAT32 boot sectors in unallocated space
 - Repair the Windows boot files (`bcdboot`)
 
+### Backups and recovery
+- **Save a disk or a partition to a VHDX image**, and restore it onto a disk. Images grow only as
+  far as what is written (on NTFS, only the space in use), and Windows opens one as a disk when
+  you double-click it, so single files can be taken out too
+- **Partition tables are saved before every apply**; History offers **Restore table** for each
+  disk a session changed
+- A **detailed log of every apply** (commands run, their output, times, errors, the disks before
+  and after), one file per apply, opened from History, to attach when asking for support
+
 ### Insight
 - Disk health as Windows reports it: status, temperature, wear, power-on hours, errors
 - Space analysis: the largest folders and files on a drive
@@ -80,10 +89,15 @@ away. Light and dark themes follow the system.
 | **Least privilege** | Reading needs no administrator rights. Windows asks once, when you apply, for a short-lived helper process. |
 | **Protected partitions** | The running Windows volume, EFI, MSR and dynamic (LDM) disks are guarded. Shrinking never goes below the space in use plus a margin, and also respects the limit Windows reports. |
 | **Raw engine discipline** | Data is copied first and the partition table is written last; if writing the table fails, the old one is restored. Volumes being changed are locked and dismounted, and volumes in use are read from a VSS snapshot. On NTFS only used clusters are copied. A move whose old and new places overlap is copied in the safe direction. |
+| **Moves survive a power cut** | A move keeps a progress journal, saved only at points from which copying again is safe, and the partition carries a type Windows leaves alone until the move ends. After a power cut or an error the app offers to finish the move from where it stopped. |
+| **Tables saved first** | Before any change, the partition table of every disk the plan touches is saved; one click puts it back. |
+| **BitLocker** | Encrypted volumes are recognised (without administrator rights, and again from the boot sector at apply time) and are never moved, copied or cloned sector by sector. |
 
-> **Note:** A power cut in the middle of a move whose old and new places overlap can damage the
-> partition being moved. Keep backups of important data, and try raw operations (move, copy,
-> clone, recover) on a virtual disk (VHDX) first.
+> **Tested on real disks:** `tools/test-vhdx.ps1` attaches two VHDX files as disks and runs the
+> app's own code on them (create, move, a move cut part-way and finished, a table restored after
+> a delete, copy, clone, images saved and restored, GPT/MBR conversion, a lost partition
+> recovered), checking every file byte by byte after each step. It asks once for administrator
+> permission and touches no other disk. Keep backups of important data all the same.
 
 ### Not supported, by design
 - Moving the running Windows partition (it needs Windows stopped, e.g. WinPE)
@@ -144,6 +158,9 @@ rpm --surface <disk> <report.json>               surface test
 rpm --recover <disk> quick|deep <report.json>    search for lost partitions
 ```
 
+Data folder (`%LOCALAPPDATA%\RustPartitionManager`): `logs\` holds one log per apply, `tables\`
+the partition tables saved before each apply, and `journal\` the progress of a move under way.
+
 Interface screenshots without opening a window:
 `cargo build -p rpm-app --features shots`, then `rpm --shots <folder> [en]`.
 
@@ -201,12 +218,18 @@ The bundled IBM Plex Sans Arabic fonts are licensed under the SIL Open Font Lice
   - التحويل بين MBR و GPT دون مسح الملفات.
   - البحث عن الأقسام المحذوفة واستعادتها.
   - إصلاح ملفات الإقلاع.
+- **النسخ الاحتياطي:**
+  - حفظ قرص أو قسم في ملف صورة VHDX واستعادته.
+  - حفظ جدول الأقسام تلقائيًا قبل كل تطبيق، مع زر «استعادة الجدول» في السجل.
+  - سجل تفصيلي لكل عملية تطبيق (الأوامر والأوقات والأخطاء) يُرفق عند طلب الدعم.
 - **الفحص والمعلومات:**
   - صحة الأقراص، وتحليل المساحة، وفحص سطح القرص.
   - فحص التوافق مع Windows 11.
 - **الأمان:**
   - كل تغيير يدخل خطة تُراجع وتُحاكى قبل التنفيذ، ويُعاد التحقق منها لحظة التطبيق.
   - إذن المسؤول يُطلب مرة واحدة عند التطبيق فقط.
+  - النقل يكمل من حيث توقف بعد انقطاع الكهرباء، بسجل تقدّم يُحفظ على القرص.
+  - أقسام BitLocker المشفّرة لا تُنسخ ولا تُنقل قطاعًا قطاعًا.
   - لا يُثبَّت أي برنامج تشغيل نواة.
 - **التحديث:** موقّع، ويرفض البرنامج أي إصدار لا يحمل توقيع المطوّر.
 

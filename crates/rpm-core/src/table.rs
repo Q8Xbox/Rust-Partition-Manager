@@ -2,7 +2,7 @@
 //! themselves: copying a partition, cloning a disk, recovering a lost partition, and
 //! converting a disk between GPT and MBR with its partitions kept.
 
-use crate::model::{Fs, Kind};
+use crate::model::{Fs, GPT_HIDDEN, Kind, Partition, Style, kind_from_gpt, kind_from_mbr, mbr_hidden};
 
 pub const GPT_BASIC: &str = "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7";
 pub const GPT_EFI: &str = "C12A7328-F81F-11D2-BA4B-00A0C93EC93B";
@@ -68,10 +68,221 @@ pub fn guid_bytes(text: &str) -> Option<[u8; 16]> {
     Some(out)
 }
 
+// ------------------------------------------------------------------ whole tables
+
+/// PARTITION_STYLE values in DRIVE_LAYOUT_INFORMATION_EX.
+const STYLE_MBR: i32 = 0;
+const STYLE_GPT: i32 = 1;
+
+/// One entry of a partition table, as Windows' DRIVE_LAYOUT_INFORMATION_EX holds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    pub offset: u64,
+    pub length: u64,
+    pub number: u32,
+    // MBR
+    pub mbr_type: u8,
+    pub boot: bool,
+    pub hidden_sectors: u32,
+    // GPT
+    pub gpt_type: [u8; 16],
+    pub gpt_id: [u8; 16],
+    pub attributes: u64,
+    pub name: [u16; 36],
+}
+
+impl Entry {
+    pub fn empty() -> Entry {
+        Entry { offset: 0, length: 0, number: 0, mbr_type: 0, boot: false, hidden_sectors: 0, gpt_type: [0; 16], gpt_id: [0; 16], attributes: 0, name: [0; 36] }
+    }
+}
+
+/// A partition table (byte offsets as in the x64 structures; a test checks them).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Layout {
+    pub style: Style,
+    pub signature: u32,
+    pub disk_id: [u8; 16],
+    pub usable_start: u64,
+    pub usable_length: u64,
+    pub max_count: u32,
+    pub entries: Vec<Entry>,
+}
+
+pub const HEAD: usize = 48;
+pub const ENTRY: usize = 144;
+
+fn get_u32(b: &[u8], o: usize) -> u32 {
+    u32::from_le_bytes(b[o..o + 4].try_into().unwrap())
+}
+
+fn get_u64(b: &[u8], o: usize) -> u64 {
+    u64::from_le_bytes(b[o..o + 8].try_into().unwrap())
+}
+
+impl Layout {
+    pub fn parse(b: &[u8]) -> Option<Layout> {
+        if b.len() < HEAD {
+            return None;
+        }
+        let style = match get_u32(b, 0) as i32 {
+            s if s == STYLE_GPT => Style::Gpt,
+            s if s == STYLE_MBR => Style::Mbr,
+            _ => return None,
+        };
+        let count = (get_u32(b, 4) as usize).min(b.len().saturating_sub(HEAD) / ENTRY);
+        let mut l = Layout { style, signature: 0, disk_id: [0; 16], usable_start: 0, usable_length: 0, max_count: 0, entries: Vec::new() };
+        if style == Style::Mbr {
+            l.signature = get_u32(b, 8);
+        } else {
+            l.disk_id.copy_from_slice(&b[8..24]);
+            l.usable_start = get_u64(b, 24);
+            l.usable_length = get_u64(b, 32);
+            l.max_count = get_u32(b, 40);
+        }
+        for i in 0..count {
+            let e = &b[HEAD + i * ENTRY..HEAD + (i + 1) * ENTRY];
+            let mut x = Entry::empty();
+            x.offset = get_u64(e, 8);
+            x.length = get_u64(e, 16);
+            x.number = get_u32(e, 24);
+            if style == Style::Mbr {
+                x.mbr_type = e[32];
+                x.boot = e[33] != 0;
+                x.hidden_sectors = get_u32(e, 36);
+            } else {
+                x.gpt_type.copy_from_slice(&e[32..48]);
+                x.gpt_id.copy_from_slice(&e[48..64]);
+                x.attributes = get_u64(e, 64);
+                for (k, c) in x.name.iter_mut().enumerate() {
+                    *c = u16::from_le_bytes([e[72 + k * 2], e[73 + k * 2]]);
+                }
+            }
+            l.entries.push(x);
+        }
+        Some(l)
+    }
+
+    /// The structure IOCTL_DISK_SET_DRIVE_LAYOUT_EX takes; every entry is written.
+    pub fn bytes(&self) -> Vec<u8> {
+        let mut entries = self.entries.clone();
+        if self.style == Style::Mbr {
+            // MBR tables come in groups of four slots
+            while entries.len() < 4 || !entries.len().is_multiple_of(4) {
+                entries.push(Entry::empty());
+            }
+        }
+        let mut b = vec![0u8; HEAD + entries.len() * ENTRY];
+        let style = if self.style == Style::Gpt { STYLE_GPT } else { STYLE_MBR } as u32;
+        b[0..4].copy_from_slice(&style.to_le_bytes());
+        b[4..8].copy_from_slice(&(entries.len() as u32).to_le_bytes());
+        if self.style == Style::Mbr {
+            b[8..12].copy_from_slice(&self.signature.to_le_bytes());
+        } else {
+            b[8..24].copy_from_slice(&self.disk_id);
+            b[24..32].copy_from_slice(&self.usable_start.to_le_bytes());
+            b[32..40].copy_from_slice(&self.usable_length.to_le_bytes());
+            b[40..44].copy_from_slice(&self.max_count.to_le_bytes());
+        }
+        for (i, x) in entries.iter().enumerate() {
+            let e = &mut b[HEAD + i * ENTRY..HEAD + (i + 1) * ENTRY];
+            e[0..4].copy_from_slice(&style.to_le_bytes());
+            e[8..16].copy_from_slice(&x.offset.to_le_bytes());
+            e[16..24].copy_from_slice(&x.length.to_le_bytes());
+            e[24..28].copy_from_slice(&x.number.to_le_bytes());
+            e[28] = 1; // RewritePartition
+            if self.style == Style::Mbr {
+                e[32] = x.mbr_type;
+                e[33] = x.boot as u8;
+                e[34] = (x.mbr_type != 0) as u8; // RecognizedPartition
+                e[36..40].copy_from_slice(&x.hidden_sectors.to_le_bytes());
+            } else {
+                e[32..48].copy_from_slice(&x.gpt_type);
+                e[48..64].copy_from_slice(&x.gpt_id);
+                e[64..72].copy_from_slice(&x.attributes.to_le_bytes());
+                for (k, c) in x.name.iter().enumerate() {
+                    e[72 + k * 2..74 + k * 2].copy_from_slice(&c.to_le_bytes());
+                }
+            }
+        }
+        b
+    }
+
+    /// Partitions in use (MBR's empty slots left out).
+    pub fn used(&self) -> impl Iterator<Item = &Entry> {
+        self.entries.iter().filter(move |e| e.length > 0 && (self.style == Style::Gpt || e.mbr_type != 0))
+    }
+
+    /// The partitions this table describes, as the planner models them (no volumes: what is on
+    /// them is known only once Windows reads the table). MBR's extended containers are left out.
+    pub fn partitions(&self) -> Vec<Partition> {
+        let containers: Vec<(u64, u64)> =
+            self.used().filter(|e| self.style == Style::Mbr && kind_from_mbr(e.mbr_type) == Kind::Extended).map(|e| (e.offset, e.offset + e.length)).collect();
+        let mut out: Vec<Partition> = self
+            .used()
+            .filter_map(|e| {
+                let (kind, type_code, name, hidden) = if self.style == Style::Gpt {
+                    let guid = guid_text(&e.gpt_type);
+                    let kind = kind_from_gpt(&guid);
+                    let end = e.name.iter().position(|&c| c == 0).unwrap_or(e.name.len());
+                    (kind, format!("{{{guid}}}"), String::from_utf16_lossy(&e.name[..end]), kind == Kind::Basic && e.attributes & GPT_HIDDEN != 0)
+                } else {
+                    (kind_from_mbr(e.mbr_type), format!("0x{:02X}", e.mbr_type), String::new(), mbr_hidden(e.mbr_type))
+                };
+                if kind == Kind::Extended {
+                    return None;
+                }
+                let logical = containers.iter().any(|&(a, z)| e.offset >= a && e.offset + e.length <= z);
+                Some(Partition { number: e.number, offset: e.offset, size: e.length, kind, type_code, name, active: e.boot, logical, hidden, volume: None })
+            })
+            .collect();
+        out.sort_by_key(|p| p.offset);
+        out
+    }
+
+    /// Put a new entry in: GPT appends, MBR takes a free primary slot.
+    pub fn add(&mut self, mut e: Entry) -> Result<(), String> {
+        if self.style == Style::Gpt {
+            if self.used().count() >= self.max_count.max(1) as usize {
+                return Err("the partition table is full".into());
+            }
+            self.entries.retain(|x| x.length > 0);
+            self.entries.push(e);
+            return Ok(());
+        }
+        while self.entries.len() < 4 {
+            self.entries.push(Entry::empty());
+        }
+        let slot = self.entries.iter().take(4).position(|x| x.mbr_type == 0 || x.length == 0).ok_or("all four MBR slots are taken")?;
+        e.number = 0;
+        self.entries[slot] = e;
+        Ok(())
+    }
+}
+
+
+/// "XXXXXXXX-XXXX-..." from a GUID as stored on the disk (the inverse of `guid_bytes`).
+pub fn guid_text(b: &[u8; 16]) -> String {
+    format!(
+        "{:08X}-{:04X}-{:04X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}",
+        u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+        u16::from_le_bytes([b[4], b[5]]),
+        u16::from_le_bytes([b[6], b[7]]),
+        b[8],
+        b[9],
+        b[10],
+        b[11],
+        b[12],
+        b[13],
+        b[14],
+        b[15]
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{kind_from_gpt, kind_from_mbr};
+    use crate::model::MIB;
 
     #[test]
     fn every_type_maps_back_to_its_kind() {
@@ -99,5 +310,64 @@ mod tests {
         assert_eq!(&b[..8], &[0xA2, 0xA0, 0xD0, 0xEB, 0xE5, 0xB9, 0x33, 0x44]);
         assert_eq!(&b[8..], &[0x87, 0xC0, 0x68, 0xB6, 0xB7, 0x26, 0x99, 0xC7]);
         assert!(guid_bytes("nope").is_none());
+    }
+    #[test]
+    fn layouts_round_trip_through_bytes() {
+        let mut e = Entry::empty();
+        e.offset = MIB;
+        e.length = 100 * MIB;
+        e.gpt_type = guid_bytes(GPT_BASIC).unwrap();
+        e.gpt_id = [7u8; 16];
+        e.attributes = GPT_HIDDEN;
+        e.name[0] = 'D' as u16;
+        let l = Layout { style: Style::Gpt, signature: 0, disk_id: [7u8; 16], usable_start: 17408, usable_length: 1 << 30, max_count: 128, entries: vec![e] };
+        assert_eq!(Layout::parse(&l.bytes()).unwrap(), l);
+        // MBR fills up to four slots
+        let mut m = Layout { style: Style::Mbr, signature: 0xDEAD_BEEF, disk_id: [0; 16], usable_start: 0, usable_length: 0, max_count: 0, entries: vec![] };
+        let mut x = Entry::empty();
+        x.offset = MIB;
+        x.length = MIB * 10;
+        x.mbr_type = 0x07;
+        x.hidden_sectors = 2048;
+        m.add(x.clone()).unwrap();
+        let back = Layout::parse(&m.bytes()).unwrap();
+        assert_eq!(back.entries.len(), 4);
+        assert_eq!(back.signature, 0xDEAD_BEEF);
+        assert_eq!(back.used().count(), 1);
+        assert_eq!(back.entries[0].hidden_sectors, 2048);
+        for _ in 0..3 {
+            m.add(x.clone()).unwrap();
+        }
+        assert!(m.add(x).is_err(), "a fifth primary partition has no slot");
+    }
+
+    #[test]
+    fn tables_become_partitions() {
+        let mut l = Layout { style: Style::Gpt, signature: 0, disk_id: [1; 16], usable_start: 17408, usable_length: 1 << 30, max_count: 128, entries: vec![] };
+        for (i, (kind, off)) in [(Kind::Efi, MIB), (Kind::Basic, 200 * MIB), (Kind::Msr, 101 * MIB)].into_iter().enumerate() {
+            let mut e = Entry::empty();
+            e.offset = off;
+            e.length = 99 * MIB;
+            e.number = i as u32 + 1;
+            e.gpt_type = guid_bytes(gpt_type(kind).unwrap()).unwrap();
+            l.entries.push(e);
+        }
+        l.entries[1].attributes = GPT_HIDDEN;
+        l.entries[1].name[..4].copy_from_slice(&[68, 97, 116, 97]);
+        let parts = Layout::parse(&l.bytes()).unwrap().partitions();
+        assert_eq!(parts.iter().map(|p| p.kind).collect::<Vec<_>>(), vec![Kind::Efi, Kind::Msr, Kind::Basic], "in disk order");
+        assert!(parts[2].hidden && parts[2].name == "Data" && parts[2].volume.is_none());
+        // MBR: the extended container is not a partition, what is inside it is logical
+        let mut m = Layout { style: Style::Mbr, signature: 9, disk_id: [0; 16], usable_start: 0, usable_length: 0, max_count: 0, entries: vec![] };
+        for (t, off, len) in [(0x07u8, MIB, 10 * MIB), (0x0F, 20 * MIB, 100 * MIB), (0, 0, 0), (0, 0, 0), (0x07, 21 * MIB, 50 * MIB)] {
+            let mut e = Entry::empty();
+            (e.mbr_type, e.offset, e.length) = (t, off, len);
+            m.entries.push(e);
+        }
+        let parts = m.partitions();
+        assert_eq!(parts.len(), 2);
+        assert!(!parts[0].logical && parts[1].logical);
+        // too short to be a table
+        assert!(Layout::parse(&[1, 0, 0]).is_none());
     }
 }

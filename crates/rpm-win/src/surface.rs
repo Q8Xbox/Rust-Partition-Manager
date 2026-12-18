@@ -48,7 +48,7 @@ impl Report {
 
     /// Bytes per second so far.
     pub fn speed(&self) -> u64 {
-        if self.elapsed_ms == 0 { 0 } else { self.done * 1000 / self.elapsed_ms }
+        (self.done * 1000).checked_div(self.elapsed_ms).unwrap_or(0)
     }
 }
 

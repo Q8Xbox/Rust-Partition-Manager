@@ -112,6 +112,7 @@ pub(crate) mod tests {
                 capacity: size_mib * MIB,
                 free: size_mib * MIB / 2,
                 windows: false,
+                encrypted: false,
             }),
         }
     }

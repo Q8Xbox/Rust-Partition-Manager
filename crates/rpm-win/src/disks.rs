@@ -167,6 +167,7 @@ fn read_disk(number: u32) -> Option<Disk> {
         }
         _ => return Some(disk),
     }
+    let mbr_signature = if disk.style == Style::Mbr { unsafe { (*layout).Anonymous.Mbr.Signature } } else { 1 };
     for i in 0..(count as usize).min(max) {
         let e = unsafe { std::ptr::read_unaligned(entries.add(i)) };
         if e.PartitionLength <= 0 {
@@ -205,8 +206,19 @@ fn read_disk(number: u32) -> Option<Disk> {
     if let Some(first) = disk.partitions.iter().map(|p| p.offset).min() {
         disk.usable_start = disk.usable_start.min(first);
     }
+    // A blank disk (all zeros: a new one, or one wiped) is reported as MBR with no signature and
+    // no partitions; Windows' own tools call it not initialized, and so does this program.
+    if blank_mbr(disk.style, mbr_signature, disk.partitions.len()) {
+        disk.style = Style::Raw;
+        disk.usable_start = 0;
+        disk.usable_end = size;
+    }
     disk.sort();
     Some(disk)
+}
+
+fn blank_mbr(style: Style, signature: u32, partitions: usize) -> bool {
+    style == Style::Mbr && signature == 0 && partitions == 0
 }
 
 struct VolumeInfo {
@@ -283,8 +295,30 @@ fn read_volume(path: &str, windows: Option<char>) -> Option<VolumeInfo> {
             capacity: total,
             free,
             windows: letter.is_some() && letter == windows,
+            encrypted: letter.is_some_and(bitlocker),
         },
     })
+}
+
+/// Whether BitLocker protects the volume at this drive letter, as File Explorer shows it. Unlike
+/// the BitLocker WMI class this needs no administrator rights. Volumes without a letter are
+/// checked by the raw engine itself, from their first sector, before anything is copied.
+fn bitlocker(letter: char) -> bool {
+    use windows::Win32::Foundation::PROPERTYKEY;
+    use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
+    use windows::Win32::UI::Shell::{IShellItem2, PropertiesSystem::PSGetPropertyKeyFromName, SHCreateItemFromParsingName};
+    unsafe {
+        // Either this thread already has COM (any apartment will do), or it gets it here.
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let mut key = PROPERTYKEY::default();
+        if PSGetPropertyKeyFromName(windows::core::w!("System.Volume.BitLockerProtection"), &mut key).is_err() {
+            return false;
+        }
+        let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem2>(&HSTRING::from(format!("{letter}:\\")), None) else { return false };
+        // 0 or missing: no BitLocker on this volume; 2: off. Anything else is on, suspended,
+        // locked, or being encrypted or decrypted.
+        item.GetInt32(&key).is_ok_and(|v| v != 0 && v != 2)
+    }
 }
 
 /// Every physical disk with its partitions and volumes, and the drive letters used by anything
@@ -328,10 +362,21 @@ mod tests {
         // Every Windows machine has at least the disk it runs from, holding the Windows volume.
         assert!(!disks.is_empty());
         assert!(disks.iter().any(|d| d.partitions.iter().any(|p| p.is_windows())), "{disks:#?}");
+        // the answer is only checked for being an answer: this machine may or may not use BitLocker
+        let w = disks.iter().flat_map(|d| &d.partitions).find(|p| p.is_windows()).and_then(|p| p.letter()).unwrap();
+        let _ = bitlocker(w);
         for d in &disks {
             for w in d.partitions.windows(2) {
                 assert!(w[0].offset <= w[1].offset);
             }
         }
+    }
+
+    #[test]
+    fn a_blank_disk_is_not_initialized() {
+        assert!(blank_mbr(Style::Mbr, 0, 0));
+        assert!(!blank_mbr(Style::Mbr, 0x1234, 0), "an initialized MBR disk with no partitions");
+        assert!(!blank_mbr(Style::Mbr, 0, 1), "partitions without a signature are still partitions");
+        assert!(!blank_mbr(Style::Gpt, 0, 0));
     }
 }

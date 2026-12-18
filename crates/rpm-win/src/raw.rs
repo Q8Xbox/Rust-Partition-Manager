@@ -20,7 +20,7 @@ use rpm_core::bootsect;
 use rpm_core::model::{Disk, Fs, GPT_HIDDEN, Kind, MIB, Partition, Style, kind_from_mbr, mbr_hidden};
 use rpm_core::ops::{self, ConvertRoute, Op, Target};
 use rpm_core::script;
-use rpm_core::table;
+use rpm_core::table::{self, Entry, Layout, guid_text};
 use std::ffi::c_void;
 use windows::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE};
 use windows::Win32::Storage::FileSystem::*;
@@ -148,23 +148,88 @@ fn normalize(ranges: &[(u64, u64)]) -> Vec<(u64, u64)> {
 fn copy(src: &Device, src_base: u64, dst: &Device, dst_base: u64, ranges: &[(u64, u64)], reverse: bool, progress: Progress) -> Result<(), String> {
     let ranges = normalize(ranges);
     let total: u64 = ranges.iter().map(|r| r.1).sum();
-    let mut done = 0u64;
-    let mut buf = Buf::new(CHUNK);
-    let mut pieces: Vec<(u64, u64)> = Vec::new();
-    for &(o, l) in &ranges {
+    let started = std::time::Instant::now();
+    crate::log::line(&format!(
+        "copying {total} bytes in {} ranges from {src_base} to {dst_base}{}",
+        ranges.len(),
+        if reverse { ", last range first" } else { "" }
+    ));
+    let result = copy_ranges(src, src_base, dst, dst_base, &ranges, total, reverse, progress);
+    let secs = started.elapsed().as_secs_f64().max(0.001);
+    match &result {
+        Ok(()) => crate::log::line(&format!("copied in {secs:.1} s ({:.0} MB/s)", total as f64 / secs / 1e6)),
+        Err(e) => crate::log::line(&format!("copying stopped after {secs:.1} s: {e}")),
+    }
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn copy_ranges(src: &Device, src_base: u64, dst: &Device, dst_base: u64, ranges: &[(u64, u64)], total: u64, reverse: bool, progress: Progress) -> Result<(), String> {
+    copy_pieces(src, src_base, dst, dst_base, &pieces(ranges, CHUNK, reverse), total, None, progress)
+}
+
+/// The ranges cut into pieces of at most `piece` bytes, in the order they are copied.
+fn pieces(ranges: &[(u64, u64)], piece: u64, reverse: bool) -> Vec<(u64, u64)> {
+    let mut out: Vec<(u64, u64)> = Vec::new();
+    for &(o, l) in ranges {
         let mut at = 0;
         while at < l {
-            let n = CHUNK.min(l - at);
-            pieces.push((o + at, n));
+            let n = piece.min(l - at);
+            out.push((o + at, n));
             at += n;
         }
     }
     if reverse {
-        pieces.reverse();
+        out.reverse();
     }
+    out
+}
+
+/// Where a copy that can be resumed stands, and how it records that.
+struct Checkpoints<'a> {
+    /// Bytes already copied (in copying order) by an earlier run: skipped.
+    skip: u64,
+    /// The widest stretch of the source a checkpoint may cover (see `MoveJournal::span`).
+    span: u64,
+    /// Record that every piece before this many bytes is on the disk.
+    save: &'a mut dyn FnMut(u64) -> Result<(), String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn copy_pieces(src: &Device, src_base: u64, dst: &Device, dst_base: u64, pieces: &[(u64, u64)], total: u64, mut journal: Option<Checkpoints>, progress: Progress) -> Result<(), String> {
+    let mut done = 0u64;
+    let mut buf = Buf::new(pieces.iter().map(|p| p.1).max().unwrap_or(CHUNK).max(4096));
     let mut last = std::time::Instant::now();
+    let mut saved_at = std::time::Instant::now();
+    // the source stretch the pieces since the last checkpoint came from
+    let mut batch: Option<(u64, u64)> = None;
     progress(0, total);
-    for (o, n) in pieces {
+    for &(o, n) in pieces {
+        if let Some(j) = journal.as_mut() {
+            if done < j.skip {
+                done += n;
+                continue;
+            }
+            let wider = batch.map_or((o, o + n), |(lo, hi)| (lo.min(o), hi.max(o + n)));
+            if batch.is_some() && (wider.1 - wider.0 > j.span || saved_at.elapsed().as_secs() >= 2) {
+                // everything so far is on the disk before the journal says so
+                unsafe { FlushFileBuffers(dst.0) }.map_err(|e| e.message())?;
+                (j.save)(done)?;
+                saved_at = std::time::Instant::now();
+                batch = Some((o, o + n));
+            } else {
+                batch = Some(wider);
+            }
+        }
+        #[cfg(test)]
+        if tests::power_cut(dst, dst_base + o, n) {
+            return Err("power cut".into());
+        }
+        // the real-disk tests slow a move down to cut it part-way (debug builds only)
+        #[cfg(debug_assertions)]
+        if let Some(ms) = std::env::var("RPM_TEST_SLOW_MS").ok().and_then(|v| v.parse::<u64>().ok()) {
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+        }
         let b = buf.get(n);
         read_at(src, src_base + o, b)?;
         write_at(dst, dst_base + o, b)?;
@@ -175,6 +240,9 @@ fn copy(src: &Device, src_base: u64, dst: &Device, dst_base: u64, ranges: &[(u64
         }
     }
     unsafe { FlushFileBuffers(dst.0) }.map_err(|e| e.message())?;
+    if let Some(j) = journal.as_mut() {
+        (j.save)(done)?;
+    }
     progress(total, total);
     Ok(())
 }
@@ -189,10 +257,12 @@ fn lock(volume_path: &str, name: &str) -> Result<Lock, String> {
     let dev = open(volume_path.trim_end_matches('\\'), true)?;
     for _ in 0..12 {
         if control(&dev, FSCTL_LOCK_VOLUME, None).is_ok() {
+            crate::log::line(&format!("locked {name} ({volume_path})"));
             return Ok(Lock(dev));
         }
         std::thread::sleep(std::time::Duration::from_millis(250));
     }
+    crate::log::line(&format!("could not lock {name} ({volume_path}): in use"));
     Err(format!("{name} is in use: close the programs and windows that have files open on it, then try again."))
 }
 
@@ -277,6 +347,7 @@ impl Shadow {
         let (id, device) = line.split_once('|').ok_or("unexpected shadow copy answer")?;
         let mut s = Shadow { id: id.to_string(), dev: None };
         s.dev = Some(open(device.trim(), false)?);
+        crate::log::line(&format!("shadow copy {} of {volume_path} at {}", s.id, device.trim()));
         Ok(s)
     }
 }
@@ -357,176 +428,43 @@ fn finish_ntfs(dst: &Device, offset: u64, sector: u64) -> Result<(), String> {
 
 // ------------------------------------------------------------------ partition tables
 
-/// One entry of a partition table, as Windows' DRIVE_LAYOUT_INFORMATION_EX holds it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Entry {
-    offset: u64,
-    length: u64,
-    number: u32,
-    // MBR
-    mbr_type: u8,
-    boot: bool,
-    hidden_sectors: u32,
-    // GPT
-    gpt_type: [u8; 16],
-    gpt_id: [u8; 16],
-    attributes: u64,
-    name: [u16; 36],
+/// The disk's partition table, as Windows reports it.
+fn read_layout(dev: &Device) -> Result<Layout, String> {
+    let words = disks::ioctl(dev, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, None).ok_or("the partition table could not be read")?;
+    let b = unsafe { std::slice::from_raw_parts(words.as_ptr() as *const u8, words.len() * 8) };
+    Layout::parse(b).ok_or_else(|| "the partition table is neither GPT nor MBR".to_string())
 }
 
-impl Entry {
-    fn empty() -> Entry {
-        Entry { offset: 0, length: 0, number: 0, mbr_type: 0, boot: false, hidden_sectors: 0, gpt_type: [0; 16], gpt_id: [0; 16], attributes: 0, name: [0; 36] }
+/// Write a whole table (every entry) and let Windows read it again.
+fn write_layout(dev: &Device, l: &Layout) -> Result<(), String> {
+    crate::log::line(&format!("writing a {} table with {} partitions:\n{}", text_style(l.style), l.used().count(), describe(l)));
+    control(dev, IOCTL_DISK_SET_DRIVE_LAYOUT_EX, Some(&l.bytes())).map_err(|e| format!("writing the partition table: {e}"))?;
+    let _ = control(dev, IOCTL_DISK_UPDATE_PROPERTIES, None);
+    Ok(())
+}
+
+fn text_style(s: Style) -> &'static str {
+    match s {
+        Style::Gpt => "GPT",
+        Style::Mbr => "MBR",
+        Style::Raw => "raw",
     }
 }
 
-/// A partition table (byte offsets as in the x64 structures; a test checks them).
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Layout {
-    style: Style,
-    signature: u32,
-    disk_id: [u8; 16],
-    usable_start: u64,
-    usable_length: u64,
-    max_count: u32,
-    entries: Vec<Entry>,
-}
-
-const HEAD: usize = 48;
-const ENTRY: usize = 144;
-
-fn get_u32(b: &[u8], o: usize) -> u32 {
-    u32::from_le_bytes(b[o..o + 4].try_into().unwrap())
-}
-
-fn get_u64(b: &[u8], o: usize) -> u64 {
-    u64::from_le_bytes(b[o..o + 8].try_into().unwrap())
-}
-
-impl Layout {
-    fn read(dev: &Device) -> Result<Layout, String> {
-        let words = disks::ioctl(dev, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, None).ok_or("the partition table could not be read")?;
-        let b = unsafe { std::slice::from_raw_parts(words.as_ptr() as *const u8, words.len() * 8) };
-        Layout::parse(b).ok_or_else(|| "the partition table is neither GPT nor MBR".to_string())
-    }
-
-    fn parse(b: &[u8]) -> Option<Layout> {
-        let style = match get_u32(b, 0) as i32 {
-            s if s == PARTITION_STYLE_GPT.0 => Style::Gpt,
-            s if s == PARTITION_STYLE_MBR.0 => Style::Mbr,
-            _ => return None,
-        };
-        let count = (get_u32(b, 4) as usize).min(b.len().saturating_sub(HEAD) / ENTRY);
-        let mut l = Layout { style, signature: 0, disk_id: [0; 16], usable_start: 0, usable_length: 0, max_count: 0, entries: Vec::new() };
-        if style == Style::Mbr {
-            l.signature = get_u32(b, 8);
-        } else {
-            l.disk_id.copy_from_slice(&b[8..24]);
-            l.usable_start = get_u64(b, 24);
-            l.usable_length = get_u64(b, 32);
-            l.max_count = get_u32(b, 40);
-        }
-        for i in 0..count {
-            let e = &b[HEAD + i * ENTRY..HEAD + (i + 1) * ENTRY];
-            let mut x = Entry::empty();
-            x.offset = get_u64(e, 8);
-            x.length = get_u64(e, 16);
-            x.number = get_u32(e, 24);
-            if style == Style::Mbr {
-                x.mbr_type = e[32];
-                x.boot = e[33] != 0;
-                x.hidden_sectors = get_u32(e, 36);
-            } else {
-                x.gpt_type.copy_from_slice(&e[32..48]);
-                x.gpt_id.copy_from_slice(&e[48..64]);
-                x.attributes = get_u64(e, 64);
-                for (k, c) in x.name.iter_mut().enumerate() {
-                    *c = u16::from_le_bytes([e[72 + k * 2], e[73 + k * 2]]);
-                }
-            }
-            l.entries.push(x);
-        }
-        Some(l)
-    }
-
-    /// The structure IOCTL_DISK_SET_DRIVE_LAYOUT_EX takes; every entry is written.
-    fn bytes(&self) -> Vec<u8> {
-        let mut entries = self.entries.clone();
-        if self.style == Style::Mbr {
-            // MBR tables come in groups of four slots
-            while entries.len() < 4 || !entries.len().is_multiple_of(4) {
-                entries.push(Entry::empty());
-            }
-        }
-        let mut b = vec![0u8; HEAD + entries.len() * ENTRY];
-        let style = if self.style == Style::Gpt { PARTITION_STYLE_GPT.0 } else { PARTITION_STYLE_MBR.0 } as u32;
-        b[0..4].copy_from_slice(&style.to_le_bytes());
-        b[4..8].copy_from_slice(&(entries.len() as u32).to_le_bytes());
-        if self.style == Style::Mbr {
-            b[8..12].copy_from_slice(&self.signature.to_le_bytes());
-        } else {
-            b[8..24].copy_from_slice(&self.disk_id);
-            b[24..32].copy_from_slice(&self.usable_start.to_le_bytes());
-            b[32..40].copy_from_slice(&self.usable_length.to_le_bytes());
-            b[40..44].copy_from_slice(&self.max_count.to_le_bytes());
-        }
-        for (i, x) in entries.iter().enumerate() {
-            let e = &mut b[HEAD + i * ENTRY..HEAD + (i + 1) * ENTRY];
-            e[0..4].copy_from_slice(&style.to_le_bytes());
-            e[8..16].copy_from_slice(&x.offset.to_le_bytes());
-            e[16..24].copy_from_slice(&x.length.to_le_bytes());
-            e[24..28].copy_from_slice(&x.number.to_le_bytes());
-            e[28] = 1; // RewritePartition
-            if self.style == Style::Mbr {
-                e[32] = x.mbr_type;
-                e[33] = x.boot as u8;
-                e[34] = (x.mbr_type != 0) as u8; // RecognizedPartition
-                e[36..40].copy_from_slice(&x.hidden_sectors.to_le_bytes());
-            } else {
-                e[32..48].copy_from_slice(&x.gpt_type);
-                e[48..64].copy_from_slice(&x.gpt_id);
-                e[64..72].copy_from_slice(&x.attributes.to_le_bytes());
-                for (k, c) in x.name.iter().enumerate() {
-                    e[72 + k * 2..74 + k * 2].copy_from_slice(&c.to_le_bytes());
-                }
-            }
-        }
-        b
-    }
-
-    /// Partitions in use (MBR's empty slots left out).
-    fn used(&self) -> impl Iterator<Item = &Entry> {
-        self.entries.iter().filter(move |e| e.length > 0 && (self.style == Style::Gpt || e.mbr_type != 0))
-    }
-
-    fn write(&self, dev: &Device) -> Result<(), String> {
-        control(dev, IOCTL_DISK_SET_DRIVE_LAYOUT_EX, Some(&self.bytes())).map_err(|e| format!("writing the partition table: {e}"))?;
-        let _ = control(dev, IOCTL_DISK_UPDATE_PROPERTIES, None);
-        Ok(())
-    }
-
-    /// Put a new entry in: GPT appends, MBR takes a free primary slot.
-    fn add(&mut self, mut e: Entry) -> Result<(), String> {
-        if self.style == Style::Gpt {
-            if self.used().count() >= self.max_count.max(1) as usize {
-                return Err("the partition table is full".into());
-            }
-            self.entries.retain(|x| x.length > 0);
-            self.entries.push(e);
-            return Ok(());
-        }
-        while self.entries.len() < 4 {
-            self.entries.push(Entry::empty());
-        }
-        let slot = self.entries.iter().take(4).position(|x| x.mbr_type == 0 || x.length == 0).ok_or("all four MBR slots are taken")?;
-        e.number = 0;
-        self.entries[slot] = e;
-        Ok(())
-    }
+/// One line per partition, for the log.
+fn describe(l: &Layout) -> String {
+    l.used()
+        .map(|e| {
+            let t = if l.style == Style::Gpt { guid_text(&e.gpt_type) } else { format!("0x{:02X}", e.mbr_type) };
+            format!("  #{} at {} length {} type {t}", e.number, e.offset, e.length)
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Start a fresh, empty table of a style (IOCTL_DISK_CREATE_DISK). Sector data are not touched.
 fn create_table(dev: &Device, style: Style, signature: u32, disk_id: [u8; 16]) -> Result<(), String> {
+    crate::log::line(&format!("starting an empty {} table", text_style(style)));
     let mut b = [0u8; 24];
     if style == Style::Gpt {
         b[0..4].copy_from_slice(&(PARTITION_STYLE_GPT.0 as u32).to_le_bytes());
@@ -603,6 +541,22 @@ fn settle(disk: u32, offset: u64, letter: Option<char>) -> Result<(), String> {
 
 /// Carry out a raw operation (see `Op::raw`), or a style conversion that keeps partitions.
 /// Returns a note for the window, like storage::execute.
+/// The planner refuses BitLocker volumes it knows about; this catches the rest (a volume without a
+/// drive letter, or one encrypted since the disks were read) from the partition's first sector.
+fn refuse_bitlocker(disk: u32, p: &Partition) -> Result<(), String> {
+    let dev = open(&disk_path(disk), false)?;
+    let sector = sector_size(&dev)?;
+    let mut buf = Buf::new(sector);
+    read_at(&dev, p.offset, buf.get(sector))?;
+    if bootsect::bitlocker(buf.get(sector)) {
+        return Err(format!(
+            "{} is encrypted with BitLocker, so its sectors are not copied raw. Turn BitLocker off for it (Control Panel, BitLocker Drive Encryption), then try again",
+            volume_name(p)
+        ));
+    }
+    Ok(())
+}
+
 pub fn execute(op: &Op, progress: Progress) -> Result<String, String> {
     match op {
         Op::Move { at, new_offset } => move_partition(at, *new_offset, progress),
@@ -610,6 +564,10 @@ pub fn execute(op: &Op, progress: Progress) -> Result<String, String> {
         Op::CloneDisk { src, dst } => clone_disk(*src, *dst, progress),
         Op::Recover { disk, offset, size, fs, letter } => recover(*disk, *offset, *size, *fs, *letter),
         Op::ConvertStyle { disk, style } => convert_keep(*disk, *style),
+        Op::RestoreTable { disk, size, layout } => restore_table(*disk, *size, layout),
+        Op::ResumeMove { disk, from, to, size } => resume_move(*disk, *from, *to, *size, progress),
+        Op::SaveImage { disk, part, path } => save_image(*disk, part.as_ref(), path, progress),
+        Op::RestoreImage { path, disk, size } => restore_image(path, *disk, *size, progress),
         _ => Err("not a disk-engine operation".into()),
     }
 }
@@ -617,6 +575,7 @@ pub fn execute(op: &Op, progress: Progress) -> Result<String, String> {
 fn move_partition(at: &Target, to: u64, progress: Progress) -> Result<String, String> {
     let d = fresh(at.disk)?;
     let p = find(&d, at)?;
+    refuse_bitlocker(at.disk, &p)?;
     let recovery = p.kind == Kind::Recovery;
     if recovery {
         // Windows finds its recovery tools by where they are: it keeps a copy on C: meanwhile
@@ -633,7 +592,7 @@ fn move_partition(at: &Target, to: u64, progress: Progress) -> Result<String, St
 fn move_inner(d: &Disk, p: &Partition, to: u64, progress: Progress) -> Result<(), String> {
     let dev = open(&disk_path(d.number), true)?;
     let sector = sector_size(&dev)?;
-    let mut table = Layout::read(&dev)?;
+    let table = read_layout(&dev)?;
     let index = table.entries.iter().position(|e| e.offset == p.offset && e.length > 0).ok_or("the partition is not in the table")?;
     // Lock first: from here nothing else writes to it. The in-use map is read before dismounting.
     let mut ranges = vec![(0, p.size)];
@@ -654,39 +613,268 @@ fn move_inner(d: &Disk, p: &Partition, to: u64, progress: Progress) -> Result<()
         }
         None => None,
     };
-    // Towards the end of the disk over itself: the last part first, so nothing is overwritten
-    // before it is read.
-    copy(&dev, p.offset, &dev, to, &ranges, to > p.offset, progress)?;
-    let fs = p.volume.as_ref().and_then(|v| v.fs_kind());
-    if matches!(fs, Some(Fs::Ntfs | Fs::Fat32)) {
-        patch_sector(&dev, to, sector, |b| bootsect::set_position(b, to / sector))?;
-        if fs == Some(Fs::Fat32) {
-            patch_sector(&dev, to + 6 * sector, sector, |b| bootsect::set_position(b, to / sector))?;
-        } else {
-            finish_ntfs(&dev, to, sector)?;
+    let e = &table.entries[index];
+    let shift = to.abs_diff(p.offset);
+    // Over itself, a checkpoint may cover no more of the source than the move's distance: then
+    // nothing copied after it has overwritten what it covers, and copying it again is safe.
+    let span = if shift >= p.size { u64::MAX } else { shift };
+    let mut j = MoveJournal {
+        disk: d.number,
+        model: d.model.clone(),
+        serial: d.serial.clone(),
+        size: d.size,
+        sector,
+        from: p.offset,
+        to,
+        length: p.size,
+        style: table.style,
+        gpt_type: e.gpt_type,
+        attributes: e.attributes,
+        mbr_type: e.mbr_type,
+        fs: p.volume.as_ref().and_then(|v| v.fs_kind()),
+        letter: p.letter(),
+        // towards the end of the disk over itself: the last part first, so nothing is
+        // overwritten before it is read
+        reverse: to > p.offset,
+        ranges: normalize(&ranges),
+        piece: CHUNK.min(span),
+        span,
+        done: 0,
+    };
+    let journaled = journal_dir().is_some();
+    if journaled {
+        save_journal(&j)?;
+        // Windows must not mount, check or write to the partition while it is half moved,
+        // even after a power cut: until the move ends it carries a type Windows leaves alone.
+        let mut hidden = table.clone();
+        mark_moving(&mut hidden.entries[index], table.style);
+        if let Err(e) = write_layout(&dev, &hidden) {
+            let _ = write_layout(&dev, &table);
+            delete_journal(d.number);
+            return Err(e);
         }
     }
-    let old = table.clone();
-    table.entries[index].offset = to;
-    if table.style == Style::Mbr {
-        table.entries[index].hidden_sectors = u32::try_from(to / sector).map_err(|_| "past the reach of MBR")?;
-    }
-    if let Err(e) = table.write(&dev) {
-        let _ = old.write(&dev);
-        return Err(e);
-    }
+    run_move(&dev, &mut j, journaled, progress)?;
     drop(lock);
     // GPT keeps the letter (it follows the partition's id); MBR ties it to the offset
     settle(d.number, to, p.letter())
 }
 
+/// Copy what is left of a move, then give the partition its place and type in the table.
+/// The journal goes once the table is written.
+fn run_move(dev: &Device, j: &mut MoveJournal, journaled: bool, progress: Progress) -> Result<(), String> {
+    let list = pieces(&j.ranges, j.piece, j.reverse);
+    let total: u64 = list.iter().map(|p| p.1).sum();
+    crate::log::line(&format!(
+        "moving {} bytes from {} to {} ({} of {total} bytes already done; checkpoints every {} bytes of the source at most)",
+        j.length, j.from, j.to, j.done, j.span
+    ));
+    let started = std::time::Instant::now();
+    let copied = if journaled {
+        let mut state = j.clone();
+        let mut save = |done: u64| {
+            state.done = done;
+            save_journal(&state)
+        };
+        let r = copy_pieces(dev, j.from, dev, j.to, &list, total, Some(Checkpoints { skip: j.done, span: j.span, save: &mut save }), progress);
+        if let Some(saved) = load_journal(j.disk) {
+            j.done = saved.done;
+        }
+        r
+    } else {
+        copy_pieces(dev, j.from, dev, j.to, &list, total, None, progress)
+    };
+    crate::log::line(&format!("copying ended after {:.1} s", started.elapsed().as_secs_f64()));
+    if let Err(e) = copied {
+        return Err(if journaled {
+            format!("{e}. The move stopped part-way; its progress is saved, so it can be finished later (the app offers it when it starts)")
+        } else {
+            e
+        });
+    }
+    let sector = j.sector;
+    if matches!(j.fs, Some(Fs::Ntfs | Fs::Fat32)) {
+        patch_sector(dev, j.to, sector, |b| bootsect::set_position(b, j.to / sector))?;
+        if j.fs == Some(Fs::Fat32) {
+            patch_sector(dev, j.to + 6 * sector, sector, |b| bootsect::set_position(b, j.to / sector))?;
+        } else {
+            finish_ntfs(dev, j.to, sector)?;
+        }
+    }
+    let old = read_layout(dev)?;
+    let mut table = old.clone();
+    let e = table.entries.iter_mut().find(|e| e.offset == j.from && e.length == j.length).ok_or("the partition is no longer where the move started")?;
+    e.offset = j.to;
+    e.gpt_type = j.gpt_type;
+    e.attributes = j.attributes;
+    e.mbr_type = j.mbr_type;
+    if table.style == Style::Mbr {
+        e.hidden_sectors = u32::try_from(j.to / sector).map_err(|_| "past the reach of MBR")?;
+    }
+    if let Err(e) = write_layout(dev, &table) {
+        let _ = write_layout(dev, &old);
+        return Err(e);
+    }
+    if journaled {
+        delete_journal(j.disk);
+    }
+    Ok(())
+}
+
+/// Finish a move that stopped part-way, from its journal.
+fn resume_move(disk: u32, from: u64, to: u64, size: u64, progress: Progress) -> Result<String, String> {
+    let mut j = load_journal(disk).ok_or("there is no unfinished move on this disk")?;
+    if (j.from, j.to, j.length) != (from, to, size) {
+        return Err("the unfinished move on this disk is not the one planned".into());
+    }
+    let d = fresh(disk)?;
+    if (d.size, &d.model, &d.serial) != (j.size, &j.model, &j.serial) {
+        return Err(format!("disk {disk} is not the disk the move started on"));
+    }
+    let dev = open(&disk_path(disk), true)?;
+    if sector_size(&dev)? != j.sector {
+        return Err(format!("disk {disk} is not the disk the move started on"));
+    }
+    let table = read_layout(&dev)?;
+    if table.entries.iter().any(|e| e.offset == j.to && e.length == j.length && !moving(e, table.style)) {
+        // the table was written before the journal could go: the move is complete
+        crate::log::line("the move had already finished; only its journal was left");
+        delete_journal(disk);
+        return Ok(String::new());
+    }
+    if !table.entries.iter().any(|e| e.offset == j.from && e.length == j.length) {
+        return Err("the partition table no longer matches the unfinished move".into());
+    }
+    run_move(&dev, &mut j, true, progress)?;
+    settle(disk, j.to, j.letter)?;
+    Ok(String::new())
+}
+
+// ------------------------------------------------------------------ move journal
+
+/// A move in progress, saved where the window can find it after a power cut: the user's data
+/// folder\journal\move-disk<N>.json. Pieces are copied in a fixed order, so `done` (bytes, in
+/// that order) is all a restart needs.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MoveJournal {
+    pub disk: u32,
+    pub model: String,
+    pub serial: String,
+    pub size: u64,
+    pub sector: u64,
+    pub from: u64,
+    pub to: u64,
+    pub length: u64,
+    pub style: Style,
+    /// The partition's own entry, given back when the move ends (it is hidden meanwhile).
+    pub gpt_type: [u8; 16],
+    pub attributes: u64,
+    pub mbr_type: u8,
+    pub fs: Option<Fs>,
+    pub letter: Option<char>,
+    pub reverse: bool,
+    /// What is copied, relative to the partition's start.
+    pub ranges: Vec<(u64, u64)>,
+    /// Bytes read and written at a time.
+    pub piece: u64,
+    /// The widest stretch of the source one checkpoint covers.
+    pub span: u64,
+    /// Bytes on the disk at the last checkpoint.
+    pub done: u64,
+}
+
+impl MoveJournal {
+    pub fn total(&self) -> u64 {
+        self.ranges.iter().map(|r| r.1).sum()
+    }
+}
+
+/// The type a partition carries while it moves: no Windows version mounts it.
+const GPT_MOVING: &str = "52504D4D-4F56-494E-8000-000000000001";
+const MBR_MOVING: u8 = 0x7F;
+
+fn moving_guid() -> [u8; 16] {
+    table::guid_bytes(GPT_MOVING).unwrap_or([0x52; 16])
+}
+
+fn mark_moving(e: &mut Entry, style: Style) {
+    if style == Style::Gpt {
+        e.gpt_type = moving_guid();
+        // read-only, hidden and without a letter, should anything still look at it
+        e.attributes |= 0x1000_0000_0000_0000 | GPT_HIDDEN | 0x8000_0000_0000_0000;
+    } else {
+        e.mbr_type = MBR_MOVING;
+    }
+}
+
+fn moving(e: &Entry, style: Style) -> bool {
+    if style == Style::Gpt { e.gpt_type == moving_guid() } else { e.mbr_type == MBR_MOVING }
+}
+
+static JOURNALS: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
+
+/// Where moves keep their journals (the apply helper sets it); without it a move has none.
+pub fn set_journal_dir(dir: Option<&std::path::Path>) {
+    *JOURNALS.lock().unwrap_or_else(|e| e.into_inner()) = dir.map(|d| d.to_path_buf());
+}
+
+fn journal_dir() -> Option<std::path::PathBuf> {
+    JOURNALS.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+fn journal_path(disk: u32) -> Option<std::path::PathBuf> {
+    journal_dir().map(|d| d.join(format!("move-disk{disk}.json")))
+}
+
+/// Written to a new file, flushed to the disk, then put in place of the old one.
+fn save_journal(j: &MoveJournal) -> Result<(), String> {
+    use std::io::Write;
+    let path = journal_path(j.disk).ok_or("no journal folder")?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("the move journal: {e}"))?;
+    }
+    let tmp = path.with_extension("tmp");
+    let mut f = std::fs::File::create(&tmp).map_err(|e| format!("the move journal: {e}"))?;
+    f.write_all(&serde_json::to_vec(j).map_err(|e| e.to_string())?).map_err(|e| format!("the move journal: {e}"))?;
+    f.sync_all().map_err(|e| format!("the move journal: {e}"))?;
+    drop(f);
+    std::fs::rename(&tmp, &path).map_err(|e| format!("the move journal: {e}"))
+}
+
+fn load_journal(disk: u32) -> Option<MoveJournal> {
+    journal_path(disk).and_then(|p| read_journal(&p))
+}
+
+fn read_journal(p: &std::path::Path) -> Option<MoveJournal> {
+    std::fs::read(p).ok().and_then(|b| serde_json::from_slice(&b).ok())
+}
+
+fn delete_journal(disk: u32) {
+    if let Some(p) = journal_path(disk) {
+        let _ = std::fs::remove_file(p);
+    }
+}
+
+/// Moves that stopped part-way, from the journals in `dir` (no administrator rights needed).
+pub fn unfinished_moves(dir: &std::path::Path) -> Vec<MoveJournal> {
+    let Ok(rd) = std::fs::read_dir(dir) else { return vec![] };
+    let mut out: Vec<MoveJournal> = rd
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_str().is_some_and(|n| n.starts_with("move-disk") && n.ends_with(".json")))
+        .filter_map(|e| read_journal(&e.path()))
+        .collect();
+    out.sort_by_key(|j| j.disk);
+    out
+}
+
 fn copy_partition(at: &Target, disk: u32, offset: u64, letter: Option<char>, progress: Progress) -> Result<String, String> {
     let sd = fresh(at.disk)?;
     let p = find(&sd, at)?;
+    refuse_bitlocker(at.disk, &p)?;
     let src = source(at.disk, &p)?;
     let dst = open(&disk_path(disk), true)?;
     let sector = sector_size(&dst)?;
-    let mut table = Layout::read(&dst)?;
+    let mut table = read_layout(&dst)?;
     // into unallocated space: Windows lets a program write there, outside any volume
     copy(src.dev(), src.base, &dst, offset, &src.ranges, false, progress)?;
     if matches!(src.fs, Some(Fs::Ntfs | Fs::Fat32)) {
@@ -707,15 +895,28 @@ fn copy_partition(at: &Target, disk: u32, offset: u64, letter: Option<char>, pro
     drop(src);
     let style = table.style;
     table.add(entry_for(style, p.kind, p.volume.as_ref().and_then(|v| v.fs_kind()), offset, p.size, sector, &p.name)?)?;
-    table.write(&dst)?;
+    write_layout(&dst, &table)?;
     settle(disk, offset, letter).map(|_| String::new())
 }
 
 fn clone_disk(src: u32, dst: u32, progress: Progress) -> Result<String, String> {
+    // A copy of the disk Windows runs from keeps its identity (disk and partition ids), so it
+    // starts like the original; Windows keeps it offline while both are connected.
+    let keep = fresh(src)?.partitions.iter().any(Partition::is_windows);
+    clone_inner(src, dst, keep, progress)?;
+    Ok(if keep { "clone-boot".into() } else { String::new() })
+}
+
+/// Replace everything on `dst` with the partitions of `src`; `keep`: with `src`'s disk and
+/// partition ids, else new ones.
+fn clone_inner(src: u32, dst: u32, keep_identity: bool, progress: Progress) -> Result<(), String> {
     let sd = fresh(src)?;
     let dd = fresh(dst)?;
+    for p in &sd.partitions {
+        refuse_bitlocker(src, p)?;
+    }
     let s_dev = open(&disk_path(src), false)?;
-    let source_table = Layout::read(&s_dev)?;
+    let source_table = read_layout(&s_dev)?;
     let d_dev = open(&disk_path(dst), true)?;
     let sector = sector_size(&d_dev)?;
     if sector != sector_size(&s_dev)? {
@@ -733,7 +934,7 @@ fn clone_disk(src: u32, dst: u32, progress: Progress) -> Result<String, String> 
     // An empty table with a new identity: the old volumes disappear, the space is all free.
     create_table(&d_dev, sd.style, new_signature(), new_id())?;
     drop(locks);
-    let blank = Layout::read(&d_dev)?;
+    let blank = read_layout(&d_dev)?;
     // MBR keeps boot code in its first sector and sometimes in the gap before the first partition.
     let first = sd.partitions.iter().map(|p| p.offset).min().unwrap_or(MIB);
     if sd.style == Style::Mbr && first > sector {
@@ -751,9 +952,7 @@ fn clone_disk(src: u32, dst: u32, progress: Progress) -> Result<String, String> 
         }
         before += p.size;
     }
-    // The table last. A copy of the disk Windows runs from keeps its identity (disk and partition
-    // ids), so it starts like the original; Windows keeps it offline while both are connected.
-    let keep_identity = sd.partitions.iter().any(Partition::is_windows);
+    // the table last
     let mut t = source_table.clone();
     t.entries.retain(|e| e.length > 0 && (t.style == Style::Gpt || e.mbr_type != 0));
     if t.style == Style::Gpt {
@@ -770,7 +969,7 @@ fn clone_disk(src: u32, dst: u32, progress: Progress) -> Result<String, String> 
     } else if !keep_identity {
         t.signature = new_signature();
     }
-    t.write(&d_dev)?;
+    write_layout(&d_dev, &t)?;
     if sd.style == Style::Mbr {
         // the boot code in front of the table, as the source has it
         let mut b = Buf::new(sector);
@@ -779,7 +978,62 @@ fn clone_disk(src: u32, dst: u32, progress: Progress) -> Result<String, String> 
         patch_sector(&d_dev, 0, sector, |x| x[..440].copy_from_slice(&code))?;
     }
     let _ = storage::run(&script::settle(dst, 0, None));
-    Ok(if keep_identity { "clone-boot".into() } else { String::new() })
+    Ok(())
+}
+
+// ------------------------------------------------------------------ image files
+
+/// Run an image script and read the disk number Windows gave the image.
+fn image_disk(script: &str) -> Result<u32, String> {
+    let out = storage::run(script)?;
+    out.lines().rev().find_map(|l| l.trim().strip_prefix("RESULT=")).and_then(|n| n.trim().parse().ok()).ok_or_else(|| "Windows did not say which disk the image is".into())
+}
+
+/// A disk, or one partition, into a new VHDX file. A disk image is exact (its disk and
+/// partition ids too); a partition image is a disk of its own with that one partition. An
+/// image left unfinished is deleted.
+fn save_image(disk: u32, part: Option<&Target>, path: &str, progress: Progress) -> Result<String, String> {
+    let d = fresh(disk)?;
+    let size = match part {
+        Some(at) => at.size + 2 * MIB,
+        None => d.size,
+    };
+    let n = image_disk(&script::image_create(path, size))?;
+    crate::log::line(&format!("the image {path} is attached as disk {n}"));
+    let made = match part {
+        Some(at) => open(&disk_path(n), true)
+            .and_then(|dev| create_table(&dev, Style::Gpt, 0, new_id()))
+            .and_then(|_| copy_partition(at, n, MIB, None, progress).map(|_| ())),
+        None => clone_inner(disk, n, true, progress),
+    };
+    let detached = storage::run(&script::image_detach(path, made.is_err()));
+    made?;
+    detached.map_err(|e| format!("the image was written but could not be detached: {e}"))?;
+    Ok(String::new())
+}
+
+/// Put an image back on a disk, replacing what is there, with the identity the image holds.
+fn restore_image(path: &str, disk: u32, size: u64, progress: Progress) -> Result<String, String> {
+    let d = fresh(disk)?;
+    if d.system() {
+        return Err("Windows is running from this disk".into());
+    }
+    if d.size < size {
+        return Err(format!("disk {disk} is smaller than the image"));
+    }
+    let n = image_disk(&script::image_attach(path))?;
+    crate::log::line(&format!("the image {path} is attached read-only as disk {n}"));
+    let put = fresh(n).and_then(|img| {
+        if img.size != size {
+            return Err("the image file changed since it was chosen".to_string());
+        }
+        clone_inner(n, disk, true, progress)
+    });
+    let _ = storage::run(&script::image_detach(path, false));
+    put?;
+    // while the image was attached it had the same identity: Windows may have set one aside
+    let _ = storage::run(&script::bring_online(disk));
+    Ok(String::new())
 }
 
 fn recover(disk: u32, offset: u64, size: u64, fs: Fs, letter: Option<char>) -> Result<String, String> {
@@ -802,10 +1056,10 @@ fn recover(disk: u32, offset: u64, size: u64, fs: Fs, letter: Option<char>) -> R
         }
         _ => return Err("the lost partition's first sector has changed since the scan".into()),
     }
-    let mut table = Layout::read(&dev)?;
+    let mut table = read_layout(&dev)?;
     let style = table.style;
     table.add(entry_for(style, Kind::Basic, Some(fs), offset, size, sector, "")?)?;
-    table.write(&dev)?;
+    write_layout(&dev, &table)?;
     settle(disk, offset, letter).map(|_| String::new())
 }
 
@@ -816,7 +1070,7 @@ fn convert_keep(disk: u32, style: Style) -> Result<String, String> {
     }
     let dev = open(&disk_path(disk), true)?;
     let sector = sector_size(&dev)?;
-    let old = Layout::read(&dev)?;
+    let old = read_layout(&dev)?;
     let fs_at = |o: u64| d.partitions.iter().find(|p| p.offset == o).and_then(|p| p.volume.as_ref()).and_then(|v| v.fs_kind());
     let letters: Vec<(u64, Option<char>)> = d.partitions.iter().map(|p| (p.offset, p.letter())).collect();
     let mut new = Layout { style, signature: new_signature(), disk_id: new_id(), usable_start: 0, usable_length: 0, max_count: table::GPT_MAX as u32, entries: Vec::new() };
@@ -856,15 +1110,15 @@ fn convert_keep(disk: u32, style: Style) -> Result<String, String> {
     create_table(&dev, style, new.signature, new.disk_id)?;
     if style == Style::Gpt {
         // the usable range Windows chose for the new table
-        if let Ok(fresh_table) = Layout::read(&dev) {
+        if let Ok(fresh_table) = read_layout(&dev) {
             new.usable_start = fresh_table.usable_start;
             new.usable_length = fresh_table.usable_length;
             new.max_count = fresh_table.max_count;
         }
     }
-    if let Err(e) = new.write(&dev) {
+    if let Err(e) = write_layout(&dev, &new) {
         // put the old table back exactly as it was
-        let restored = create_table(&dev, old.style, old.signature, old.disk_id).and_then(|_| old.write(&dev));
+        let restored = create_table(&dev, old.style, old.signature, old.disk_id).and_then(|_| write_layout(&dev, &old));
         return Err(match restored {
             Ok(()) => format!("{e}; the old table was put back"),
             Err(e2) => format!("{e}; putting the old table back also failed: {e2}"),
@@ -878,26 +1132,96 @@ fn convert_keep(disk: u32, style: Style) -> Result<String, String> {
     Ok(String::new())
 }
 
-fn guid_text(b: &[u8; 16]) -> String {
-    format!(
-        "{:08X}-{:04X}-{:04X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}",
-        u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
-        u16::from_le_bytes([b[4], b[5]]),
-        u16::from_le_bytes([b[6], b[7]]),
-        b[8],
-        b[9],
-        b[10],
-        b[11],
-        b[12],
-        b[13],
-        b[14],
-        b[15]
-    )
+
+// ------------------------------------------------------------------ saved tables
+
+/// A disk's partition table as it is now, to put back later (`Op::RestoreTable`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SavedTable {
+    pub disk: u32,
+    pub model: String,
+    pub serial: String,
+    pub size: u64,
+    pub sector: u64,
+    pub style: Style,
+    pub partitions: usize,
+    /// The table (`table::Layout` bytes), base64: what `Op::RestoreTable` writes back.
+    pub layout: String,
+    /// The sectors before the first usable one, base64 (the MBR, and on GPT its header and
+    /// entries): not written back, kept so a damaged table can be studied.
+    pub head: String,
+}
+
+/// Read a disk's table (administrator). A disk without one has nothing to save.
+pub fn save_table(disk: u32) -> Result<SavedTable, String> {
+    let d = fresh(disk)?;
+    if d.style == Style::Raw {
+        return Err(format!("disk {disk} has no partition table"));
+    }
+    let dev = open(&disk_path(disk), false)?;
+    let sector = sector_size(&dev)?;
+    let mut l = read_layout(&dev)?;
+    if l.style == Style::Gpt {
+        // empty GPT slots carry nothing
+        l.entries.retain(|e| e.length > 0);
+    }
+    let head_len = if l.style == Style::Gpt { l.usable_start.clamp(sector, MIB) } else { sector };
+    let head_len = head_len.div_ceil(sector) * sector;
+    let mut buf = Buf::new(head_len);
+    read_at(&dev, 0, buf.get(head_len))?;
+    Ok(SavedTable {
+        disk,
+        model: d.model.clone(),
+        serial: d.serial.clone(),
+        size: d.size,
+        sector,
+        style: l.style,
+        partitions: l.used().filter(|e| l.style == Style::Gpt || rpm_core::model::kind_from_mbr(e.mbr_type) != Kind::Extended).count(),
+        layout: storage::base64(&l.bytes()),
+        head: storage::base64(buf.get(head_len)),
+    })
+}
+
+/// Put a saved table back: every volume on the disk is locked and taken offline, the table
+/// is written, and the table that was there is put back if Windows refuses the saved one.
+fn restore_table(disk: u32, size: u64, layout: &str) -> Result<String, String> {
+    let d = fresh(disk)?;
+    if d.size != size {
+        return Err(format!("disk {disk} is not the size it was when its table was saved"));
+    }
+    if d.system() {
+        return Err("Windows is running from this disk, so its table can only be put back from a recovery environment".into());
+    }
+    let saved = ops::restorable(layout, d.size).map_err(|_| "the saved table is damaged or does not fit this disk".to_string())?;
+    let dev = open(&disk_path(disk), true)?;
+    let old = read_layout(&dev)?;
+    crate::log::line(&format!("the table now on disk {disk}:\n{}", describe(&old)));
+    let mut locks = Vec::new();
+    for p in &d.partitions {
+        if let Some(path) = p.volume.as_ref().map(|v| v.path.clone()).filter(|s| !s.is_empty()) {
+            let l = lock(&path, &volume_name(p))?;
+            l.dismount();
+            locks.push(l);
+        }
+    }
+    create_table(&dev, saved.style, saved.signature, saved.disk_id)?;
+    if let Err(e) = write_layout(&dev, &saved) {
+        let back = create_table(&dev, old.style, old.signature, old.disk_id).and_then(|_| write_layout(&dev, &old));
+        return Err(match back {
+            Ok(()) => format!("{e}; the table that was there was put back"),
+            Err(e2) => format!("{e}; putting back the table that was there also failed: {e2}"),
+        });
+    }
+    drop(locks);
+    // Windows mounts the volumes again a moment later; their letters follow their ids
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    Ok(String::new())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rpm_core::table::{ENTRY, HEAD};
     use std::mem::{offset_of, size_of};
 
     #[test]
@@ -920,36 +1244,6 @@ mod tests {
     }
 
     #[test]
-    fn layouts_round_trip_through_bytes() {
-        let mut e = Entry::empty();
-        e.offset = MIB;
-        e.length = 100 * MIB;
-        e.gpt_type = table::guid_bytes(table::GPT_BASIC).unwrap();
-        e.gpt_id = new_id();
-        e.attributes = GPT_HIDDEN;
-        e.name[0] = 'D' as u16;
-        let l = Layout { style: Style::Gpt, signature: 0, disk_id: new_id(), usable_start: 17408, usable_length: 1 << 30, max_count: 128, entries: vec![e] };
-        assert_eq!(Layout::parse(&l.bytes()).unwrap(), l);
-        // MBR fills up to four slots
-        let mut m = Layout { style: Style::Mbr, signature: 0xDEAD_BEEF, disk_id: [0; 16], usable_start: 0, usable_length: 0, max_count: 0, entries: vec![] };
-        let mut x = Entry::empty();
-        x.offset = MIB;
-        x.length = MIB * 10;
-        x.mbr_type = 0x07;
-        x.hidden_sectors = 2048;
-        m.add(x.clone()).unwrap();
-        let back = Layout::parse(&m.bytes()).unwrap();
-        assert_eq!(back.entries.len(), 4);
-        assert_eq!(back.signature, 0xDEAD_BEEF);
-        assert_eq!(back.used().count(), 1);
-        assert_eq!(back.entries[0].hidden_sectors, 2048);
-        for _ in 0..3 {
-            m.add(x.clone()).unwrap();
-        }
-        assert!(m.add(x).is_err(), "a fifth primary partition has no slot");
-    }
-
-    #[test]
     fn ranges_are_sorted_and_joined() {
         assert_eq!(normalize(&[(10, 5), (0, 4), (4, 2), (12, 10), (30, 0)]), vec![(0, 6), (10, 12)]);
     }
@@ -969,5 +1263,123 @@ mod tests {
         // a standard user (and a missing disk) gets an error, never a panic
         assert!(open(&disk_path(9999), true).is_err());
         assert!(fresh(9999).is_err());
+    }
+
+    thread_local! {
+        /// Pieces still copied before the simulated power cut (None: no cut).
+        static CUT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    }
+
+    /// Called before each piece is copied: at the cut, the piece about to be written is left
+    /// torn (garbage over all of it) and the copy stops.
+    pub(super) fn power_cut(dst: &Device, at: u64, len: u64) -> bool {
+        CUT.with(|c| match c.get() {
+            Some(0) => {
+                let mut b = Buf::new(len);
+                b.get(len).fill(0xEE);
+                let _ = write_at(dst, at, b.get(len));
+                true
+            }
+            Some(k) => {
+                c.set(Some(k - 1));
+                false
+            }
+            None => false,
+        })
+    }
+
+    fn pattern(offset: u64) -> u8 {
+        (offset / 4096 * 7 + offset % 251) as u8
+    }
+
+    #[test]
+    fn a_move_cut_anywhere_resumes_to_the_same_result() {
+        const K: u64 = 1024;
+        let file = std::env::temp_dir().join(format!("rpm-move-{}.bin", std::process::id()));
+        let from = 8 * MIB;
+        let ranges = normalize(&[(0, MIB), (1536 * K, 2 * MIB), (4 * MIB, 3 * MIB), (7680 * K, 512 * K)]);
+        let mut cases = 0;
+        for (to, piece_cap) in [(from + MIB, CHUNK), (from - MIB, CHUNK), (from + 512 * K, 256 * K), (from - 256 * K, 256 * K), (from + 12 * MIB, 2 * MIB)] {
+            let shift = to.abs_diff(from);
+            let span = if shift >= 8 * MIB { u64::MAX } else { shift };
+            let piece = piece_cap.min(span);
+            let list = pieces(&ranges, piece, to > from);
+            let total: u64 = list.iter().map(|p| p.1).sum();
+            for cut in 0..=list.len() as u32 {
+                let mut image = vec![0u8; 24 * MIB as usize];
+                for (i, b) in image[from as usize..(from + 8 * MIB) as usize].iter_mut().enumerate() {
+                    *b = pattern(i as u64);
+                }
+                std::fs::write(&file, &image).unwrap();
+                let dev = open(file.to_str().unwrap(), true).unwrap();
+                // first run, cut after `cut` pieces (the last value: no cut at all)
+                CUT.with(|c| c.set(if (cut as usize) < list.len() { Some(cut) } else { None }));
+                let mut saved = 0u64;
+                let mut save = |d: u64| {
+                    saved = d;
+                    Ok(())
+                };
+                let first = copy_pieces(&dev, from, &dev, to, &list, total, Some(Checkpoints { skip: 0, span, save: &mut save }), &mut |_, _| {});
+                CUT.with(|c| c.set(None));
+                assert_eq!(first.is_err(), (cut as usize) < list.len());
+                // the restart, from the last checkpoint
+                let mut ignore = |_| Ok(());
+                copy_pieces(&dev, from, &dev, to, &list, total, Some(Checkpoints { skip: saved, span, save: &mut ignore }), &mut |_, _| {}).unwrap();
+                drop(dev);
+                let after = std::fs::read(&file).unwrap();
+                for &(o, l) in &ranges {
+                    for x in (o..o + l).step_by(509) {
+                        assert_eq!(after[(to + x) as usize], pattern(x), "move to {to}, cut after {cut} pieces, byte {x}");
+                    }
+                }
+                cases += 1;
+            }
+        }
+        let _ = std::fs::remove_file(&file);
+        assert!(cases > 40, "{cases} cases");
+    }
+
+    #[test]
+    fn journals_round_trip_and_moving_entries_are_recognised() {
+        let dir = std::env::temp_dir().join(format!("rpm-journal-{}", std::process::id()));
+        set_journal_dir(Some(&dir));
+        let j = MoveJournal {
+            disk: 7,
+            model: "m".into(),
+            serial: "s".into(),
+            size: 1 << 30,
+            sector: 512,
+            from: MIB,
+            to: 2 * MIB,
+            length: 100 * MIB,
+            style: Style::Gpt,
+            gpt_type: table::guid_bytes(table::GPT_BASIC).unwrap(),
+            attributes: 0,
+            mbr_type: 0,
+            fs: Some(Fs::Ntfs),
+            letter: Some('E'),
+            reverse: true,
+            ranges: vec![(0, 100 * MIB)],
+            piece: MIB,
+            span: MIB,
+            done: 5 * MIB,
+        };
+        save_journal(&j).unwrap();
+        assert_eq!(load_journal(7), Some(j.clone()));
+        assert_eq!(unfinished_moves(&dir), vec![j.clone()]);
+        delete_journal(7);
+        assert!(unfinished_moves(&dir).is_empty());
+        set_journal_dir(None);
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut e = Entry::empty();
+        e.gpt_type = j.gpt_type;
+        assert!(!moving(&e, Style::Gpt));
+        mark_moving(&mut e, Style::Gpt);
+        assert!(moving(&e, Style::Gpt) && e.attributes & GPT_HIDDEN != 0);
+        assert_eq!(rpm_core::model::kind_from_gpt(&guid_text(&e.gpt_type)), Kind::Other);
+        let mut m = Entry::empty();
+        m.mbr_type = 0x07;
+        mark_moving(&mut m, Style::Mbr);
+        assert!(moving(&m, Style::Mbr));
     }
 }

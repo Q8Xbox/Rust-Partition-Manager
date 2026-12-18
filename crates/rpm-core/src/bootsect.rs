@@ -34,6 +34,12 @@ fn sector_ok(bps: u64) -> bool {
 }
 
 /// Recognise NTFS, FAT32 or exFAT from a volume's first sector (at least 512 bytes).
+/// BitLocker replaces a volume's boot sector with its own, named "-FVE-FS-" where a file system
+/// keeps its name; the real one is stored encrypted elsewhere.
+pub fn bitlocker(b: &[u8]) -> bool {
+    b.get(3..11) == Some(b"-FVE-FS-")
+}
+
 pub fn read(b: &[u8]) -> Option<BootInfo> {
     if b.len() < 512 || b[510] != 0x55 || b[511] != 0xAA {
         return None;
@@ -179,5 +185,15 @@ pub(crate) mod tests {
         let mut f = fat32(1_000, "A");
         set_serial(&mut f, 0x1_0000_0007);
         assert_eq!(read(&f).unwrap().serial, 7);
+    }
+
+    #[test]
+    fn bitlocker_boot_sectors_are_recognised() {
+        let mut b = vec![0u8; 512];
+        b[3..11].copy_from_slice(b"-FVE-FS-");
+        assert!(bitlocker(&b));
+        b[3..11].copy_from_slice(b"NTFS    ");
+        assert!(!bitlocker(&b));
+        assert!(!bitlocker(&[0u8; 4]));
     }
 }

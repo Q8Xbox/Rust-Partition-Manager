@@ -64,6 +64,20 @@ pub enum Op {
     Merge { keep: Target, gone: Target, folder: String },
     /// Write the running Windows' boot files again (bcdboot).
     RepairBoot,
+    /// Put back a partition table saved before an earlier apply. `layout` is the table as
+    /// `table::Layout` bytes, in base64; `size` is the disk's size when it was saved, and it must
+    /// still match. Only the table changes: no sector of any partition is touched.
+    RestoreTable { disk: u32, size: u64, layout: String },
+    /// Finish a move that stopped part-way (a power cut, an error): the partition of `size`
+    /// bytes still listed at `from` goes on to `to`, from where its journal says it stopped.
+    ResumeMove { disk: u32, from: u64, to: u64, size: u64 },
+    /// Write a disk (`part` None) or one of its partitions to a new VHDX image file at `path`.
+    /// Volumes in use are read through a shadow copy; on NTFS only the space in use is copied,
+    /// and the file grows only as far as what is written. Windows opens the file as a disk.
+    SaveImage { disk: u32, part: Option<Target>, path: String },
+    /// Put an image made by SaveImage on `disk`, replacing everything on it as a clone does.
+    /// `size` is the image's disk size; the disk must be at least that large.
+    RestoreImage { path: String, disk: u32, size: u64 },
 }
 
 /// How a disk changes table style (see `Op::ConvertStyle`).
@@ -81,7 +95,8 @@ impl Op {
     /// The partition it works on, if any.
     pub fn target(&self) -> Option<Target> {
         match self {
-            Op::Initialize { .. } | Op::ConvertStyle { .. } | Op::Create { .. } | Op::CloneDisk { .. } | Op::Recover { .. } | Op::RepairBoot => None,
+            Op::Initialize { .. } | Op::ConvertStyle { .. } | Op::Create { .. } | Op::CloneDisk { .. } | Op::Recover { .. } | Op::RepairBoot | Op::RestoreTable { .. } | Op::ResumeMove { .. } | Op::RestoreImage { .. } => None,
+            Op::SaveImage { part, .. } => *part,
             Op::Merge { keep, .. } => Some(*keep),
             Op::Move { at, .. } | Op::Copy { at, .. } => Some(*at),
             Op::Delete { at }
@@ -98,12 +113,26 @@ impl Op {
 
     /// Erases data (asks with a red button).
     pub fn destructive(&self) -> bool {
-        matches!(self, Op::Delete { .. } | Op::Format { .. } | Op::Initialize { .. } | Op::CloneDisk { .. })
+        matches!(self, Op::Delete { .. } | Op::Format { .. } | Op::Initialize { .. } | Op::CloneDisk { .. } | Op::RestoreTable { .. } | Op::RestoreImage { .. })
     }
 
     /// Works on raw sectors or the partition table itself; long, and not to be interrupted.
     pub fn raw(&self) -> bool {
-        matches!(self, Op::Move { .. } | Op::Copy { .. } | Op::CloneDisk { .. } | Op::Recover { .. })
+        matches!(self, Op::Move { .. } | Op::Copy { .. } | Op::CloneDisk { .. } | Op::Recover { .. } | Op::RestoreTable { .. } | Op::ResumeMove { .. } | Op::SaveImage { .. } | Op::RestoreImage { .. })
+    }
+
+    /// The disks whose partition table it may change (their tables are saved before an apply).
+    pub fn changed_disks(&self) -> Vec<u32> {
+        match self {
+            Op::Initialize { disk } | Op::ConvertStyle { disk, .. } | Op::Create { disk, .. } | Op::Recover { disk, .. } | Op::RestoreTable { disk, .. } | Op::ResumeMove { disk, .. } | Op::RestoreImage { disk, .. } => vec![*disk],
+            Op::Copy { disk, .. } => vec![*disk],
+            Op::CloneDisk { dst, .. } => vec![*dst],
+            Op::Merge { keep, gone, .. } => vec![keep.disk, gone.disk],
+            Op::Check { .. } | Op::WipeFree { .. } | Op::RepairBoot | Op::SaveImage { .. } => vec![],
+            Op::Delete { at } | Op::Format { at, .. } | Op::Resize { at, .. } | Op::SetLetter { at, .. } | Op::SetLabel { at, .. } | Op::ConvertNtfs { at } | Op::SetHidden { at, .. } | Op::Move { at, .. } => {
+                vec![at.disk]
+            }
+        }
     }
 }
 
@@ -163,6 +192,16 @@ pub enum OpError {
     NoSpaceForFiles(u64),
     /// Not a folder name Windows accepts.
     BadFolder,
+    /// BitLocker: the sectors on the disk are encrypted, so they are never copied raw.
+    Encrypted,
+    /// A saved table that cannot be read, or whose partitions do not fit the disk.
+    BadTable,
+    /// An image file is named by its full path on a drive letter, and ends in .vhdx.
+    BadImagePath,
+    /// The image file would sit on what it holds (or, to restore, on the disk it replaces).
+    ImageOnSource,
+    /// The drive the image goes to has too little free space (bytes needed).
+    NoSpaceForImage(u64),
 }
 
 /// Drive letters a new or changed volume may use.
@@ -237,6 +276,10 @@ fn protected(p: &Partition) -> Option<OpError> {
     }
 }
 
+fn encrypted(p: &Partition) -> Option<OpError> {
+    p.volume.as_ref().is_some_and(|v| v.encrypted).then_some(OpError::Encrypted)
+}
+
 /// The rules, in one place. `None` in a field means the action is allowed.
 pub fn rights(disk: &Disk, p: &Partition) -> Rights {
     if disk.dynamic() {
@@ -271,13 +314,14 @@ pub fn rights(disk: &Disk, p: &Partition) -> Rights {
         // only with Windows stopped, which this program does not do.
         moving: (if p.kind == Kind::Recovery { None } else { protected(p) })
             .or(windows)
+            .or_else(|| encrypted(p))
             .or_else(|| p.logical.then_some(OpError::Logical))
             .or_else(|| {
                 // the slack a GPT disk keeps at its end (a megabyte or two) is no room to move in
                 let (lo, hi) = move_range(disk, p);
                 (hi.saturating_sub(lo) < p.size + MIN_PART).then_some(OpError::NoRoom)
             }),
-        copy: matches!(p.kind, Kind::Msr | Kind::Extended | Kind::Ldm).then_some(OpError::Protected(p.kind)),
+        copy: matches!(p.kind, Kind::Msr | Kind::Extended | Kind::Ldm).then_some(OpError::Protected(p.kind)).or_else(|| encrypted(p)),
         merge: merge_partner(disk, p).err(),
     }
 }
@@ -570,6 +614,7 @@ pub fn apply(disks: &mut [Disk], elsewhere: &BTreeSet<char>, op: &Op) -> Result<
                     capacity: *size,
                     free: *size,
                     windows: false,
+                    encrypted: false,
                 }),
             });
             d.sort();
@@ -600,6 +645,7 @@ pub fn apply(disks: &mut [Disk], elsewhere: &BTreeSet<char>, op: &Op) -> Result<
                 capacity: p.size,
                 free: p.size,
                 windows: false,
+                encrypted: false,
             });
         }
         Op::Resize { at, new_size } => {
@@ -791,6 +837,9 @@ pub fn apply(disks: &mut [Disk], elsewhere: &BTreeSet<char>, op: &Op) -> Result<
             if s.partitions.iter().any(|p| p.logical || p.kind == Kind::Extended) {
                 return Err(OpError::Logical);
             }
+            if s.partitions.iter().any(|p| encrypted(p).is_some()) {
+                return Err(OpError::Encrypted);
+            }
             let d = disks.iter_mut().find(|d| d.number == *dst).ok_or(OpError::NoDisk)?;
             if d.dynamic() {
                 return Err(OpError::Dynamic);
@@ -849,7 +898,7 @@ pub fn apply(disks: &mut [Disk], elsewhere: &BTreeSet<char>, op: &Op) -> Result<
                 logical: false,
                 hidden: false,
                 // what it holds is known only once Windows mounts it: count it as full
-                volume: Some(Volume { path: String::new(), letter: *letter, label: String::new(), fs: fs.ps_name().into(), capacity: *size, free: 0, windows: false }),
+                volume: Some(Volume { path: String::new(), letter: *letter, label: String::new(), fs: fs.ps_name().into(), capacity: *size, free: 0, windows: false, encrypted: false }),
             });
             d.sort();
         }
@@ -875,6 +924,104 @@ pub fn apply(disks: &mut [Disk], elsewhere: &BTreeSet<char>, op: &Op) -> Result<
                 v.free = new_size.saturating_sub(used);
             }
         }
+        Op::RestoreTable { disk, size, layout } => {
+            let d = disks.iter_mut().find(|d| d.number == *disk).ok_or(OpError::NoDisk)?;
+            if d.size != *size {
+                return Err(OpError::Changed);
+            }
+            if d.dynamic() {
+                return Err(OpError::Dynamic);
+            }
+            // Windows is running from it: its table is put back from a recovery environment
+            if d.system() {
+                return Err(OpError::SystemDisk);
+            }
+            let l = restorable(layout, d.size)?;
+            d.style = l.style;
+            if l.style == Style::Gpt {
+                d.usable_start = l.usable_start;
+                d.usable_end = l.usable_start + l.usable_length;
+            } else {
+                d.usable_start = MIB;
+                d.usable_end = d.size;
+            }
+            d.partitions = l.partitions();
+        }
+        Op::ResumeMove { disk, from, to, size } => {
+            let d = disks.iter_mut().find(|d| d.number == *disk).ok_or(OpError::NoDisk)?;
+            let p = d.partitions.iter_mut().find(|p| p.offset == *from && p.size == *size).ok_or(OpError::NoPartition)?;
+            p.offset = *to;
+            d.partitions.sort_by_key(|p| p.offset);
+        }
+        Op::SaveImage { disk, part, path } => {
+            let letter = image_letter(path)?;
+            let d = disks.iter().find(|d| d.number == *disk).ok_or(OpError::NoDisk)?;
+            if d.dynamic() {
+                return Err(OpError::Dynamic);
+            }
+            if d.style == Style::Raw {
+                return Err(OpError::Raw);
+            }
+            let sources: Vec<&Partition> = match part {
+                Some(at) => {
+                    let p = d.partitions.iter().find(|p| p.offset == at.offset).ok_or(OpError::NoPartition)?;
+                    if p.size.abs_diff(at.size) > ALIGN {
+                        return Err(OpError::Changed);
+                    }
+                    if let Some(e) = rights(d, p).copy {
+                        return Err(e);
+                    }
+                    vec![p]
+                }
+                None => {
+                    if d.partitions.is_empty() {
+                        return Err(OpError::Nothing);
+                    }
+                    if d.partitions.iter().any(|p| p.logical || p.kind == Kind::Extended) {
+                        return Err(OpError::Logical);
+                    }
+                    if d.partitions.iter().any(|p| encrypted(p).is_some()) {
+                        return Err(OpError::Encrypted);
+                    }
+                    d.partitions.iter().collect()
+                }
+            };
+            if sources.iter().any(|p| p.letter() == Some(letter)) {
+                return Err(OpError::ImageOnSource);
+            }
+            // NTFS copies what is in use; anything else is copied whole
+            let need: u64 = sources.iter().map(|p| p.volume.as_ref().filter(|v| v.fs_kind() == Some(Fs::Ntfs)).map_or(p.size, |v| v.used())).sum();
+            if let Some(v) = disks.iter_mut().flat_map(|d| d.partitions.iter_mut()).filter_map(|p| p.volume.as_mut()).find(|v| v.letter == Some(letter)) {
+                if v.free < need {
+                    return Err(OpError::NoSpaceForImage(need));
+                }
+                v.free -= need;
+            } else if !elsewhere.contains(&letter) {
+                return Err(OpError::BadImagePath);
+            }
+        }
+        Op::RestoreImage { path, disk, size } => {
+            let letter = image_letter(path)?;
+            let on_disk = disks.iter().find(|d| d.partitions.iter().any(|p| p.letter() == Some(letter))).map(|d| d.number);
+            if on_disk.is_none() && !elsewhere.contains(&letter) {
+                return Err(OpError::BadImagePath);
+            }
+            if on_disk == Some(*disk) {
+                return Err(OpError::ImageOnSource);
+            }
+            let d = disks.iter_mut().find(|d| d.number == *disk).ok_or(OpError::NoDisk)?;
+            if d.dynamic() {
+                return Err(OpError::Dynamic);
+            }
+            if d.system() {
+                return Err(OpError::SystemDisk);
+            }
+            if d.size < *size {
+                return Err(OpError::DiskTooSmall(*size));
+            }
+            // what the image holds shows once it is on the disk
+            d.partitions.clear();
+        }
         Op::RepairBoot => {
             if !disks.iter().any(|d| d.partitions.iter().any(Partition::is_windows)) {
                 return Err(OpError::NoVolume);
@@ -885,6 +1032,35 @@ pub fn apply(disks: &mut [Disk], elsewhere: &BTreeSet<char>, op: &Op) -> Result<
 }
 
 /// The disk engine writes partition tables itself, and not MBR's chain of extended tables.
+/// The drive letter of an image file's full path ("E:\\Backups\\disk 1.vhdx").
+pub fn image_letter(path: &str) -> Result<char, OpError> {
+    let b: Vec<char> = path.chars().collect();
+    let ok = b.len() > 8
+        && b[0].is_ascii_alphabetic()
+        && b[1] == ':'
+        && b[2] == '\\'
+        && path.to_ascii_lowercase().ends_with(".vhdx")
+        && !path.contains(['/', '"', '<', '>', '|', '?', '*'])
+        && !path[2..].contains(':')
+        && !path.contains("\\\\")
+        && !path.split('\\').any(|c| c == ".." || c.ends_with(' ') || c.ends_with('.'));
+    if ok { Ok(b[0].to_ascii_uppercase()) } else { Err(OpError::BadImagePath) }
+}
+
+/// A saved table, read and checked: every partition inside the disk, none overlapping another.
+pub fn restorable(layout: &str, disk_size: u64) -> Result<crate::table::Layout, OpError> {
+    let l = crate::update::base64_decode(layout).and_then(|b| crate::table::Layout::parse(&b)).ok_or(OpError::BadTable)?;
+    if l.style == Style::Gpt && (l.usable_start == 0 || l.usable_start + l.usable_length > disk_size) {
+        return Err(OpError::BadTable);
+    }
+    let mut spans: Vec<(u64, u64)> = l.partitions().iter().map(|p| (p.offset, p.end())).collect();
+    spans.sort_unstable();
+    if spans.iter().any(|&(a, z)| a == 0 || z <= a || z > disk_size) || spans.windows(2).any(|w| w[1].0 < w[0].1) {
+        return Err(OpError::BadTable);
+    }
+    Ok(l)
+}
+
 fn no_chain(d: &Disk) -> Result<(), OpError> {
     if d.partitions.iter().any(|p| p.kind == Kind::Extended) { Err(OpError::Logical) } else { Ok(()) }
 }
@@ -1193,6 +1369,121 @@ mod tests {
         assert_eq!(rights(&w, &w.partitions[2]).moving, Some(OpError::WindowsVolume));
         assert_eq!(rights(&w, &w.partitions[3]).moving, None);
         assert_eq!(rights(&w, &w.partitions[0]).moving, Some(OpError::Protected(Kind::Efi)));
+    }
+
+    #[test]
+    fn bitlocker_volumes_are_never_copied_raw() {
+        let w = disk();
+        let mut d = data_disk(1);
+        assert_eq!(rights(&d, &d.partitions[1]).moving, None);
+        d.partitions[1].volume.as_mut().unwrap().encrypted = true;
+        let r = rights(&d, &d.partitions[1]);
+        assert_eq!(r.moving, Some(OpError::Encrypted));
+        assert_eq!(r.copy, Some(OpError::Encrypted));
+        // what Windows does itself, inside the volume, still works
+        assert_eq!(r.resize, None);
+        let e = target(&d, 1);
+        assert_eq!(simulate(std::slice::from_ref(&d), &none(), &[Op::Move { at: e, new_offset: e.offset + GIB }]).unwrap_err().1, OpError::Encrypted);
+        let mut big = data_disk(2);
+        big.partitions.clear();
+        assert_eq!(simulate(&[w, d, big], &none(), &[Op::CloneDisk { src: 1, dst: 2 }]).unwrap_err().1, OpError::Encrypted);
+    }
+
+    #[test]
+    fn saved_tables_go_back_and_moves_resume() {
+        use crate::table::{Entry, Layout, guid_bytes};
+        let w = disk();
+        let d = data_disk(1);
+        // the table as it was: one data partition of 10 GiB at 1 MiB
+        let mut e = Entry::empty();
+        (e.offset, e.length, e.number) = (MIB, 10 * GIB, 1);
+        e.gpt_type = guid_bytes(crate::table::GPT_BASIC).unwrap();
+        let l = Layout { style: Style::Gpt, signature: 0, disk_id: [3; 16], usable_start: d.usable_start, usable_length: d.usable_end - d.usable_start, max_count: 128, entries: vec![e.clone()] };
+        let enc = |l: &Layout| {
+            let b = l.bytes();
+            // the planner reads base64 (written the same way as storage::base64)
+            const A: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let mut out = String::new();
+            for c in b.chunks(3) {
+                let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+                for k in 0..4 {
+                    out.push(if k <= c.len() { A[(n >> (18 - 6 * k) & 63) as usize] as char } else { '=' });
+                }
+            }
+            out
+        };
+        let restore = Op::RestoreTable { disk: 1, size: d.size, layout: enc(&l) };
+        let sim = simulate(&[w.clone(), d.clone()], &none(), std::slice::from_ref(&restore)).unwrap();
+        assert_eq!(sim[1].partitions.len(), 1);
+        assert_eq!((sim[1].partitions[0].offset, sim[1].partitions[0].size, sim[1].partitions[0].kind), (MIB, 10 * GIB, Kind::Basic));
+        assert_eq!(restore.changed_disks(), vec![1]);
+        // a disk of another size, the disk Windows runs from, a table that doesn't fit
+        let other = Op::RestoreTable { disk: 1, size: d.size + MIB, layout: enc(&l) };
+        assert_eq!(simulate(&[w.clone(), d.clone()], &none(), &[other]).unwrap_err().1, OpError::Changed);
+        let on_windows = Op::RestoreTable { disk: 0, size: w.size, layout: enc(&l) };
+        assert_eq!(simulate(&[w.clone(), d.clone()], &none(), &[on_windows]).unwrap_err().1, OpError::SystemDisk);
+        let mut past = l.clone();
+        past.entries[0].length = d.size;
+        let bad = Op::RestoreTable { disk: 1, size: d.size, layout: enc(&past) };
+        assert_eq!(simulate(&[w.clone(), d.clone()], &none(), &[bad]).unwrap_err().1, OpError::BadTable);
+        let mut overlap = l.clone();
+        let mut e2 = e.clone();
+        e2.offset = 2 * MIB;
+        overlap.entries.push(e2);
+        assert_eq!(restorable(&enc(&overlap), d.size).unwrap_err(), OpError::BadTable);
+        assert_eq!(restorable("not base64!", d.size).unwrap_err(), OpError::BadTable);
+        // a move that stopped: the partition still listed where it was goes where it was going
+        let p = d.partitions[1].clone();
+        let resume = Op::ResumeMove { disk: 1, from: p.offset, to: p.offset + GIB, size: p.size };
+        let sim = simulate(&[w.clone(), d.clone()], &none(), std::slice::from_ref(&resume)).unwrap();
+        assert!(sim[1].partitions.iter().any(|q| q.offset == p.offset + GIB && q.size == p.size));
+        let elsewhere = Op::ResumeMove { disk: 1, from: p.offset + MIB, to: p.offset + GIB, size: p.size };
+        assert_eq!(simulate(&[w, d], &none(), &[elsewhere]).unwrap_err().1, OpError::NoPartition);
+    }
+
+    #[test]
+    fn images_need_a_place_off_what_they_hold() {
+        let w = disk();
+        let d = data_disk(1);
+        let e = d.partitions[1].clone();
+        let at = target(&d, 1);
+        assert_eq!(image_letter(r"C:\Backups\disk 1.vhdx"), Ok('C'));
+        assert_eq!(image_letter(r"c:\a.VHDX"), Ok('C'));
+        assert_eq!(image_letter(r"C:\.vhdx"), Err(OpError::BadImagePath), "no name before the extension");
+        for bad in [r"C:\b\x.vhd", r"\\server\share\x.vhdx", r"C:\..\x.vhdx", r"C:\a:b\x.vhdx", "C:/x/disk.vhdx", r"C:\a\\b.vhdx"] {
+            assert_eq!(image_letter(bad), Err(OpError::BadImagePath), "{bad}");
+        }
+        let letter = e.letter().expect("the sample partition has a letter");
+        let on_itself = Op::SaveImage { disk: 1, part: Some(at), path: format!(r"{letter}:\img\self.vhdx") };
+        assert_eq!(simulate(&[w.clone(), d.clone()], &none(), &[on_itself]).unwrap_err().1, OpError::ImageOnSource);
+        let whole_on_itself = Op::SaveImage { disk: 1, part: None, path: format!(r"{letter}:\img\self.vhdx") };
+        assert_eq!(simulate(&[w.clone(), d.clone()], &none(), &[whole_on_itself]).unwrap_err().1, OpError::ImageOnSource);
+        // onto the Windows drive: its free space goes down by what the image needs
+        let c_free = w.partitions.iter().find_map(|p| p.volume.as_ref().filter(|v| v.letter == Some('C')).map(|v| v.free)).unwrap();
+        let save = Op::SaveImage { disk: 1, part: Some(at), path: r"C:\img\part.vhdx".into() };
+        let sim = simulate(&[w.clone(), d.clone()], &none(), std::slice::from_ref(&save)).unwrap();
+        let after = sim[0].partitions.iter().find_map(|p| p.volume.as_ref().filter(|v| v.letter == Some('C')).map(|v| v.free)).unwrap();
+        assert!(after < c_free);
+        assert_eq!(sim[1], d, "nothing on the source changes");
+        assert!(save.changed_disks().is_empty());
+        let mut full = w.clone();
+        for p in &mut full.partitions {
+            if let Some(v) = p.volume.as_mut().filter(|v| v.letter == Some('C')) {
+                v.free = MIB;
+            }
+        }
+        assert!(matches!(simulate(&[full, d.clone()], &none(), std::slice::from_ref(&save)).unwrap_err().1, OpError::NoSpaceForImage(_)));
+        // a letter no disk has and Windows doesn't know
+        let nowhere = Op::SaveImage { disk: 1, part: None, path: r"Q:\img\disk.vhdx".into() };
+        assert_eq!(simulate(&[w.clone(), d.clone()], &none(), &[nowhere]).unwrap_err().1, OpError::BadImagePath);
+        // restoring: never over Windows, never onto the disk holding the file, never too small
+        let back = |disk: u32, size: u64, path: &str| Op::RestoreImage { path: path.into(), disk, size };
+        assert_eq!(simulate(&[w.clone(), d.clone()], &none(), &[back(0, MIB, &format!(r"{letter}:\img\x.vhdx"))]).unwrap_err().1, OpError::SystemDisk);
+        assert_eq!(simulate(&[w.clone(), d.clone()], &none(), &[back(1, MIB, &format!(r"{letter}:\img\x.vhdx"))]).unwrap_err().1, OpError::ImageOnSource);
+        assert_eq!(simulate(&[w.clone(), d.clone()], &none(), &[back(1, d.size + 1, r"C:\img\x.vhdx")]).unwrap_err().1, OpError::DiskTooSmall(d.size + 1));
+        let sim = simulate(&[w, d], &none(), &[back(1, MIB, r"C:\img\x.vhdx")]).unwrap();
+        assert!(sim[1].partitions.is_empty());
+        let _ = e;
     }
 
     #[test]

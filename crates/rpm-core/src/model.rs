@@ -117,6 +117,10 @@ pub struct Volume {
     pub free: u64,
     /// The running Windows lives here (it holds %SystemRoot%).
     pub windows: bool,
+    /// Encrypted with BitLocker (or being encrypted, decrypted, suspended or locked). Its sectors
+    /// on the disk are not the files Windows shows, so they are never copied raw.
+    #[serde(default)]
+    pub encrypted: bool,
 }
 
 impl Volume {

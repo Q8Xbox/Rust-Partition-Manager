@@ -160,6 +160,59 @@ pub fn attach_console() {
     }
 }
 
+/// Windows' own file dialog for a VHDX image: where to save one (`save`), or which to open.
+/// Blocking: call it from a thread of its own (it sets that thread up for COM). The dialog
+/// belongs to the window in front, so it stays on top of it.
+pub fn pick_image(save: bool, title: &str, suggested: &str) -> Option<std::path::PathBuf> {
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree};
+    use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+    use windows::Win32::UI::Shell::*;
+    use windows::core::Interface;
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let dlg: IFileDialog = if save {
+            CoCreateInstance::<_, IFileSaveDialog>(&FileSaveDialog, None, CLSCTX_INPROC_SERVER).ok()?.cast().ok()?
+        } else {
+            CoCreateInstance::<_, IFileOpenDialog>(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?.cast().ok()?
+        };
+        let filter = [COMDLG_FILTERSPEC { pszName: w!("VHDX"), pszSpec: w!("*.vhdx") }];
+        dlg.SetFileTypes(&filter).ok()?;
+        dlg.SetDefaultExtension(w!("vhdx")).ok()?;
+        dlg.SetTitle(&HSTRING::from(title)).ok()?;
+        if save && !suggested.is_empty() {
+            dlg.SetFileName(&HSTRING::from(suggested)).ok()?;
+        }
+        let must = if save { FOS_NOREADONLYRETURN } else { FOS_FILEMUSTEXIST };
+        dlg.SetOptions(dlg.GetOptions().ok()? | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | must).ok()?;
+        let owner = windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow();
+        dlg.Show(Some(owner)).ok()?;
+        let path = dlg.GetResult().ok()?.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let text = path.to_string().ok();
+        CoTaskMemFree(Some(path.0 as *const _));
+        text.map(std::path::PathBuf::from)
+    }
+}
+
+/// The disk size an image file holds (no administrator rights needed).
+pub fn image_size(path: &Path) -> Result<u64, String> {
+    use windows::Win32::Storage::Vhd::*;
+    unsafe {
+        let kind = VIRTUAL_STORAGE_TYPE { DeviceId: VIRTUAL_STORAGE_TYPE_DEVICE_UNKNOWN, VendorId: VIRTUAL_STORAGE_TYPE_VENDOR_UNKNOWN };
+        let mut h = windows::Win32::Foundation::HANDLE::default();
+        let mut params = OPEN_VIRTUAL_DISK_PARAMETERS { Version: OPEN_VIRTUAL_DISK_VERSION_2, ..Default::default() };
+        params.Anonymous.Version2.GetInfoOnly = true.into();
+        OpenVirtualDisk(&kind, &HSTRING::from(path.as_os_str()), VIRTUAL_DISK_ACCESS_NONE, OPEN_VIRTUAL_DISK_FLAG_NONE, Some(&params), &mut h)
+            .ok()
+            .map_err(|e| e.message())?;
+        let mut info = GET_VIRTUAL_DISK_INFO { Version: GET_VIRTUAL_DISK_INFO_SIZE, ..Default::default() };
+        let mut len = size_of::<GET_VIRTUAL_DISK_INFO>() as u32;
+        let r = GetVirtualDiskInformation(h, &mut len, &mut info, None).ok().map_err(|e| e.message());
+        let _ = windows::Win32::Foundation::CloseHandle(h);
+        r?;
+        Ok(info.Anonymous.Size.VirtualSize)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -202,7 +202,7 @@ Write-Output 'RESULT=boot'
             );
         }
         // carried out by the raw-disk engine (rpm-win::raw), not by a script
-        Op::Move { .. } | Op::Copy { .. } | Op::CloneDisk { .. } | Op::Recover { .. } => {
+        Op::Move { .. } | Op::Copy { .. } | Op::CloneDisk { .. } | Op::Recover { .. } | Op::RestoreTable { .. } | Op::ResumeMove { .. } | Op::SaveImage { .. } | Op::RestoreImage { .. } => {
             s.push_str("throw 'This operation runs in the disk engine, not in PowerShell.'\n");
         }
     }
@@ -326,6 +326,58 @@ pub fn offered_fs(size: u64) -> Vec<Fs> {
     [Fs::Ntfs, Fs::ExFat, Fs::Fat32].into_iter().filter(|f| size <= f.max_size()).collect()
 }
 
+// ------------------------------------------------------------------ image files
+
+/// diskpart, fed a script file; its own words become the error when it fails.
+fn diskpart(lines: &str) -> String {
+    format!(
+        r#"$f = [IO.Path]::GetTempFileName()
+Set-Content -LiteralPath $f -Value "{lines}" -Encoding ASCII
+$o = & "$env:SystemRoot\System32\diskpart.exe" /s $f 2>&1 | Out-String
+Remove-Item -LiteralPath $f
+if ($LASTEXITCODE -ne 0) {{ throw ('diskpart: ' + (($o.Trim() -split "`n" | Select-Object -Last 2) -join ' ').Trim()) }}
+"#
+    )
+}
+
+/// The disk number Windows gave an attached image, as RESULT=<n>.
+const IMAGE_NUMBER: &str = "$n = (Get-DiskImage -ImagePath $img | Get-Disk).Number\nif ($null -eq $n) { throw 'The image was attached, but Windows shows no disk for it.' }\nWrite-Output \"RESULT=$n\"\n";
+
+/// A new VHDX image file of `size` bytes that grows as it is written, attached as a disk.
+/// `path` was checked by the planner (a full path ending in .vhdx, no quotes).
+pub fn image_create(path: &str, size: u64) -> String {
+    let mib = size.div_ceil(crate::model::MIB).max(3);
+    let mut body = format!("$img = {}\nif (Test-Path -LiteralPath $img) {{ throw 'The image file already exists.' }}\n", quote(path));
+    body.push_str(&diskpart(&format!("create vdisk file=`\"$img`\" maximum={mib} type=expandable`r`nattach vdisk`r`n")));
+    body.push_str(IMAGE_NUMBER);
+    wrap(&body)
+}
+
+/// Attach an image file as a disk Windows will not write to.
+pub fn image_attach(path: &str) -> String {
+    let mut body = format!("$img = {}\nif (-not (Test-Path -LiteralPath $img)) {{ throw 'The image file is not there.' }}\n", quote(path));
+    body.push_str(&diskpart("select vdisk file=`\"$img`\"`r`nattach vdisk readonly`r`n"));
+    body.push_str(IMAGE_NUMBER);
+    wrap(&body)
+}
+
+/// Bring a disk Windows set aside (offline or read-only) back.
+pub fn bring_online(disk: u32) -> String {
+    wrap(&format!(
+        "$d = Get-Disk -Number {disk}\nif ($d.IsOffline) {{ Set-Disk -Number {disk} -IsOffline $false }}\nif ($d.IsReadOnly) {{ Set-Disk -Number {disk} -IsReadOnly $false }}\nUpdate-Disk -Number {disk}\n"
+    ))
+}
+
+/// Detach an image file, and with `delete` remove it (an image left unfinished).
+pub fn image_detach(path: &str, delete: bool) -> String {
+    let mut body = format!("$img = {}\n", quote(path));
+    body.push_str(&diskpart("select vdisk file=`\"$img`\"`r`ndetach vdisk`r`n"));
+    if delete {
+        body.push_str("Remove-Item -LiteralPath $img -Force\n");
+    }
+    wrap(&body)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -398,5 +450,16 @@ mod tests {
     fn fat32_is_offered_only_when_it_fits() {
         assert_eq!(offered_fs(8 * GIB), vec![Fs::Ntfs, Fs::ExFat, Fs::Fat32]);
         assert_eq!(offered_fs(64 * GIB), vec![Fs::Ntfs, Fs::ExFat]);
+    }
+
+    #[test]
+    fn image_scripts_quote_the_path() {
+        let s = image_create(r"E:\It's mine\disk 1.vhdx", 3 * crate::model::MIB + 1);
+        assert!(s.contains(r"$img = 'E:\It''s mine\disk 1.vhdx'"));
+        assert!(s.contains("maximum=4 type=expandable"));
+        assert!(s.contains("RESULT=$n"));
+        assert!(image_attach(r"E:\a.vhdx").contains("attach vdisk readonly"));
+        assert!(image_detach(r"E:\a.vhdx", true).contains("Remove-Item -LiteralPath $img"));
+        assert!(!image_detach(r"E:\a.vhdx", false).contains("Remove-Item -LiteralPath $img -Force"));
     }
 }

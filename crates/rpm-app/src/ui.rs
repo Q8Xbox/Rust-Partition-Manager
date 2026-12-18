@@ -5,6 +5,7 @@ use crate::apply;
 use crate::recover;
 use crate::space;
 use crate::surface;
+use crate::tables;
 use crate::text::{self, fsi, ltr, size, size_short};
 use crate::update::{self, Phase};
 use rpm_core::layout::{self, Slot};
@@ -26,6 +27,8 @@ const TRAY_STAGED: i32 = 1;
 const TRAY_BUSY: i32 = 2;
 const TRAY_DONE: i32 = 3;
 const TRAY_ERROR: i32 = 4;
+/// A move stopped part-way and can be finished.
+const TRAY_RESUME: i32 = 5;
 
 #[derive(Debug, Clone)]
 enum DlgKind {
@@ -45,6 +48,8 @@ enum DlgKind {
     /// Places a copy can go: (disk, offset, gap size).
     Copy { at: Target, dests: Vec<(u32, u64, u64)> },
     Clone { src: u32, dsts: Vec<u32> },
+    /// Put an image file on one of `dsts`.
+    RestoreImage { path: String, size: u64, dsts: Vec<u32> },
     Merge { keep: Target, gone: Target },
     Recover { disk: u32, found: rpm_win::recover::Found },
 }
@@ -89,6 +94,8 @@ struct Model {
     health: Option<Result<Vec<Health>, String>>,
     health_loading: bool,
     history: Vec<apply::Session>,
+    /// Moves that stopped part-way (their journals), read with the disks.
+    moves: Vec<rpm_win::raw::MoveJournal>,
     updates: update::Updates,
     dialog: Option<Dialog>,
     elevated: bool,
@@ -377,6 +384,7 @@ fn render_disks(ui: &AppWindow, m: &Model) {
                         // somewhere on some disk has room for it
                         can_copy: r.copy.is_none() && m.view.iter().any(|e| layout::slots(e).iter().any(|s| matches!(*s, Slot::Free { size, .. } if size >= p.size))),
                         can_merge: r.merge.is_none(),
+                        can_image: r.copy.is_none(),
                     });
                 }
                 Slot::Free { offset, size: sz } => {
@@ -426,6 +434,7 @@ fn render_disks(ui: &AppWindow, m: &Model) {
                         can_move: false,
                         can_copy: false,
                         can_merge: false,
+                        can_image: false,
                     });
                 }
             }
@@ -500,7 +509,7 @@ fn render_disks(ui: &AppWindow, m: &Model) {
             glyph: "\u{EB05}".into(),
             label: l!("المساحة المستخدمة", "Space in use").into(),
             value: size(used).into(),
-            sub: if cap > 0 { lf!("{}٪ من {} في الأقسام", "{}% of {} in partitions", used * 100 / cap, size(cap)) } else { String::new() }.into(),
+            sub: (used * 100).checked_div(cap).map(|pct| lf!("{}٪ من {} في الأقسام", "{}% of {} in partitions", pct, size(cap))).unwrap_or_default().into(),
         },
         Stat {
             glyph: "\u{E710}".into(),
@@ -605,7 +614,8 @@ fn render_history(ui: &AppWindow, m: &Model) {
     let items: Vec<HistItem> = m
         .history
         .iter()
-        .map(|s| {
+        .enumerate()
+        .map(|(i, s)| {
             let ok = s.entries.iter().filter(|e| e.ok == Some(true)).count();
             let failed = s.entries.iter().any(|e| e.ok == Some(false));
             let title = if failed {
@@ -623,7 +633,22 @@ fn render_history(ui: &AppWindow, m: &Model) {
                     None => tag(lf!("{} (لم تُنفّذ)", "{} (not run)", e.title), 0),
                 })
                 .collect();
-            HistItem { title: title.into(), when: text::ago(s.at).into(), lines: model(lines) }
+            let tables: Vec<VolChip> = s
+                .tables
+                .iter()
+                .filter_map(|name| {
+                    let disk = name.rsplit_once("-disk")?.1.strip_suffix(".json")?.parse::<u32>().ok()?;
+                    Some(VolChip { key: name.into(), label: lf!("القرص {}", "disk {}", disk).into(), sub: Default::default() })
+                })
+                .collect();
+            HistItem {
+                index: i as i32,
+                title: title.into(),
+                when: text::ago(s.at).into(),
+                lines: model(lines),
+                log: apply::log_path(&s.log).is_some_and(|p| p.is_file()),
+                tables: model(tables),
+            }
         })
         .collect();
     ui.set_history(model(items));
@@ -678,6 +703,17 @@ fn render_tray(ui: &AppWindow, m: &Model) {
         (TRAY_BUSY, lf!("جارٍ تطبيق {}…", "Applying {}…", text::ops_count(m.plan.len())), detail)
     } else if let Some((mode, t, d)) = &m.result {
         (*mode, t.clone(), d.clone())
+    } else if let Some(j) = m.moves.first().filter(|_| m.plan.is_empty()) {
+        (
+            TRAY_RESUME,
+            lf!("توقف نقل قسم على القرص {} قبل أن يكتمل", "A move on disk {} stopped before it finished", j.disk),
+            lf!(
+                "نُقل {} من {}. القسم مخفي عن Windows حتى يكتمل النقل.",
+                "{} of {} moved. The partition stays hidden from Windows until the move is finished.",
+                size(j.done.min(j.total())),
+                size(j.total())
+            ),
+        )
     } else if !m.plan.is_empty() {
         (TRAY_STAGED, lf!("{} بانتظار التطبيق", "{} waiting to be applied", text::ops_count(m.plan.len())), titles.last().cloned().unwrap_or_default())
     } else {
@@ -725,9 +761,11 @@ fn reload(ui: &AppWindow) {
     let weak = ui.as_weak();
     std::thread::spawn(move || {
         let (disks, elsewhere) = rpm_win::disks::read();
+        let moves = unfinished_moves();
         let _ = slint::invoke_from_event_loop(move || {
             let Some(ui) = weak.upgrade() else { return };
             let dropped = with(|m| {
+                m.moves = moves;
                 m.disks = disks;
                 m.elsewhere = elsewhere;
                 m.loading = false;
@@ -1053,7 +1091,7 @@ fn open_dialog(ui: &AppWindow, action: &str, key: &str) {
             ui.set_dlg_choice_label(l!("أين تُكتب النسخة", "Where the copy goes").into());
             DLG_COPY
         }
-        DlgKind::Clone { .. } => DLG_CLONE,
+        DlgKind::Clone { .. } | DlgKind::RestoreImage { .. } => DLG_CLONE,
         DlgKind::Merge { gone, .. } => {
             let folder = with(|m| {
                 let q = m.view_disk(gone.disk).and_then(|d| d.by_offset(gone.offset));
@@ -1173,6 +1211,95 @@ fn open_clone(ui: &AppWindow, src: u32) {
     ui.set_dlg_mode(DLG_CLONE);
 }
 
+// ------------------------------------------------------------------ image files
+
+/// Ask Windows' file dialog for an image path on a thread of its own, then go on in the window.
+fn pick_image(ui: &AppWindow, save: bool, title: String, suggested: String, then: impl FnOnce(&AppWindow, String) + Send + 'static) {
+    let weak = ui.as_weak();
+    std::thread::spawn(move || {
+        let Some(path) = rpm_win::system::pick_image(save, &title, &suggested) else { return };
+        let path = path.display().to_string();
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(ui) = weak.upgrade() {
+                then(&ui, path);
+            }
+        });
+    });
+}
+
+/// A file name for a new image: what it holds and the date.
+fn image_name(what: &str) -> String {
+    let clean: String = what.chars().map(|c| if r#"\/:*?"<>|"#.contains(c) { ' ' } else { c }).collect();
+    format!("{} {}.vhdx", clean.split_whitespace().collect::<Vec<_>>().join(" "), &rpm_win::log::file_stamp()[..8])
+}
+
+/// Save a disk (`part` None) or a partition to an image file: the file dialog, then the plan.
+fn open_save_image(ui: &AppWindow, disk: u32, part: Option<Target>) {
+    let Some(what) = with(|m| {
+        let d = m.view_disk(disk)?;
+        Some(match part {
+            Some(at) => d.by_offset(at.offset).map(text::part_name).unwrap_or_default(),
+            None => text::disk_title(d),
+        })
+    }) else {
+        return;
+    };
+    let title = lf!("حفظ {} في صورة", "Save {} to an image", what);
+    pick_image(ui, true, title.clone(), image_name(&what), move |ui, path| {
+        let op = Op::SaveImage { disk, part, path };
+        with(|m| m.dialog = Some(Dialog { kind: DlgKind::Confirm(vec![op.clone()]), fs_list: vec![], letters: vec![] }));
+        ui.set_dlg_title(title.into());
+        ui.set_dlg_body(text::op_note(&op).into());
+        ui.set_dlg_action(l!("أضف إلى الخطة", "Add to the plan").into());
+        ui.set_dlg_danger(false);
+        validate(ui);
+        ui.set_dlg_mode(DLG_CONFIRM);
+    });
+}
+
+/// Put an image file back on a disk: the file dialog, then which disk.
+fn open_restore_image(ui: &AppWindow) {
+    pick_image(ui, false, l!("اختر صورة لاستعادتها", "Choose an image to restore").into(), String::new(), |ui, path| {
+        let bytes = match rpm_win::system::image_size(std::path::Path::new(&path)) {
+            Ok(s) => s,
+            Err(e) => {
+                with(|m| m.result = Some((TRAY_ERROR, l!("تعذّرت قراءة الصورة", "The image couldn't be read").into(), e)));
+                render(ui);
+                return;
+            }
+        };
+        let (dsts, names) = with(|m| {
+            let dsts: Vec<u32> = m
+                .view
+                .iter()
+                .filter(|d| {
+                    let mut sim = m.view.clone();
+                    ops::apply(&mut sim, &m.elsewhere, &Op::RestoreImage { path: path.clone(), disk: d.number, size: bytes }).is_ok()
+                })
+                .map(|d| d.number)
+                .collect();
+            let names: Vec<SharedString> = dsts.iter().filter_map(|n| m.view_disk(*n)).map(|e| SharedString::from(format!("{} · {}", text::disk_title(e), size(e.size)))).collect();
+            (dsts, names)
+        });
+        let none = dsts.is_empty();
+        let op_note = text::op_note(&Op::RestoreImage { path: path.clone(), disk: 0, size: bytes });
+        let file = text::file_name(&path).to_string();
+        with(|m| m.dialog = Some(Dialog { kind: DlgKind::RestoreImage { path, size: bytes, dsts }, fs_list: vec![], letters: vec![] }));
+        ui.set_dlg_title(lf!("استعادة {}", "Restore {}", file).into());
+        ui.set_dlg_body(format!("{op_note}\n\n{}", lf!("الصورة لقرص حجمه {}.", "The image holds a disk of {}.", size(bytes))).into());
+        ui.set_dlg_action(l!("أضف إلى الخطة", "Add to the plan").into());
+        ui.set_dlg_danger(true);
+        ui.set_dlg_choices(model(names));
+        ui.set_dlg_choice(0);
+        ui.set_dlg_choice_label(l!("القرص الهدف (يُمسح كله)", "Target disk (erased completely)").into());
+        validate(ui);
+        if none {
+            ui.set_dlg_error(l!("لا قرص يتسع لهذه الصورة (ولا تُستعاد فوق قرص Windows ولا فوق القرص الذي يحملها).", "No disk can take this image (and it is never restored over the Windows disk or the disk that holds it).").into());
+        }
+        ui.set_dlg_mode(DLG_CLONE);
+    });
+}
+
 /// Bring back a partition the search found.
 fn open_recover(ui: &AppWindow, index: usize) {
     let Some((disk, found)) = with(|m| m.recover.as_ref().and_then(|r| r.found.get(index).cloned().map(|f| (r.disk, f)))) else { return };
@@ -1205,6 +1332,60 @@ fn open_repair_boot(ui: &AppWindow) {
     ui.set_dlg_body(text::op_note(&Op::RepairBoot).into());
     ui.set_dlg_action(l!("أضف إلى الخطة", "Add to the plan").into());
     ui.set_dlg_danger(false);
+    validate(ui);
+    ui.set_dlg_mode(DLG_CONFIRM);
+}
+
+fn unfinished_moves() -> Vec<rpm_win::raw::MoveJournal> {
+    rpm_win::raw::unfinished_moves(&crate::data_dir().join("journal"))
+}
+
+/// Finish a move that stopped part-way (through the plan, like any change).
+fn open_resume_move(ui: &AppWindow) {
+    let Some(j) = with(|m| m.moves.first().cloned()) else { return };
+    let op = Op::ResumeMove { disk: j.disk, from: j.from, to: j.to, size: j.length };
+    with(|m| m.dialog = Some(Dialog { kind: DlgKind::Confirm(vec![op.clone()]), fs_list: vec![], letters: vec![] }));
+    ui.set_dlg_title(text::op_title(&[], &op).into());
+    let state = lf!(
+        "نُقل {} من {} قبل أن يتوقف. لا تفصل القرص ولا تُطفئ الجهاز حتى ينتهي.",
+        "{} of {} had moved when it stopped. Don't unplug the disk or turn off the PC until it finishes.",
+        size(j.done.min(j.total())),
+        size(j.total())
+    );
+    ui.set_dlg_body(format!("{}\n\n{state}", text::op_note(&op)).into());
+    ui.set_dlg_action(l!("أضف إلى الخطة", "Add to the plan").into());
+    ui.set_dlg_danger(false);
+    validate(ui);
+    ui.set_dlg_mode(DLG_CONFIRM);
+}
+
+/// Put a partition table saved before an earlier apply back (through the plan, like any change).
+fn open_restore_table(ui: &AppWindow, name: &str) {
+    let Some(saved) = tables::load(name) else {
+        with(|m| m.result = Some((TRAY_ERROR, l!("تعذّرت قراءة الجدول المحفوظ", "The saved table couldn't be read").into(), name.to_string())));
+        render(ui);
+        return;
+    };
+    if let Some(why) = with(|m| tables::mismatch(&saved, &m.disks)) {
+        with(|m| m.result = Some((TRAY_ERROR, l!("لا يُستعاد هذا الجدول", "This table can't be restored").into(), why)));
+        render(ui);
+        return;
+    }
+    let op = tables::restore_op(&saved);
+    with(|m| m.dialog = Some(Dialog { kind: DlgKind::Confirm(vec![op.clone()]), fs_list: vec![], letters: vec![] }));
+    ui.set_dlg_title(text::op_title(&[], &op).into());
+    let t = &saved.table;
+    let saved_note = lf!(
+        "حُفظ {} قبل التغييرات: جدول {} فيه {} من {}.",
+        "Saved {} before the changes: a {} table with {} on {}.",
+        text::ago(saved.at),
+        ltr(text::style_name(t.style)),
+        text::parts_count(t.partitions),
+        t.model
+    );
+    ui.set_dlg_body(format!("{}\n\n{saved_note}", text::op_note(&op)).into());
+    ui.set_dlg_action(l!("أضف إلى الخطة", "Add to the plan").into());
+    ui.set_dlg_danger(true);
     validate(ui);
     ui.set_dlg_mode(DLG_CONFIRM);
 }
@@ -1290,6 +1471,7 @@ fn dialog_ops(ui: &AppWindow) -> Option<Vec<Op>> {
                 vec![Op::Copy { at: *at, disk, offset, letter }]
             }
             DlgKind::Clone { src, dsts } => vec![Op::CloneDisk { src: *src, dst: *dsts.get(ui.get_dlg_choice().max(0) as usize)? }],
+            DlgKind::RestoreImage { path, size, dsts } => vec![Op::RestoreImage { path: path.clone(), disk: *dsts.get(ui.get_dlg_choice().max(0) as usize)?, size: *size }],
             DlgKind::Merge { keep, gone } => vec![Op::Merge { keep: *keep, gone: *gone, folder: label }],
             DlgKind::Recover { disk, found } => vec![Op::Recover { disk: *disk, offset: found.offset, size: found.size, fs: found.fs, letter }],
         })
@@ -1382,9 +1564,11 @@ fn apply_plan(ui: &AppWindow) {
     std::thread::spawn(move || {
         let outcome = apply::apply(&plan, &result);
         let (disks, elsewhere) = rpm_win::disks::read();
+        let moves = unfinished_moves();
         let _ = slint::invoke_from_event_loop(move || {
             let Some(ui) = weak.upgrade() else { return };
             with(|m| {
+                m.moves = moves;
                 m.busy = false;
                 m.apply_progress = None;
                 m.step = None;
@@ -1405,7 +1589,7 @@ fn apply_plan(ui: &AppWindow) {
                             })
                             .collect();
                         if o.done > 0 || o.failed.is_some() {
-                            apply::record(&mut m.history, apply::Session { at: update::now(), entries });
+                            apply::record(&mut m.history, apply::Session { at: update::now(), entries, log: o.log.clone(), tables: o.tables.clone() });
                         }
                         m.result = Some(match &o.failed {
                             None => (
@@ -1532,7 +1716,7 @@ fn render_space(ui: &AppWindow, m: &Model) {
             },
         ));
     }
-    rows.sort_by(|a, b| b.0.cmp(&a.0));
+    rows.sort_by_key(|r| std::cmp::Reverse(r.0));
     ui.set_space_rows(model(rows.into_iter().map(|(_, r)| r).collect()));
     ui.set_space_where(fsi(&scan.path_of(&m.space_trail).display().to_string()).into());
     ui.set_space_can_up(!m.space_trail.is_empty());
@@ -2122,6 +2306,7 @@ fn build() -> Option<AppWindow> {
             health: None,
             health_loading: false,
             history: apply::load_history(),
+            moves: unfinished_moves(),
             updates: update::Updates::new(),
             dialog: None,
             elevated,
@@ -2187,8 +2372,21 @@ fn build() -> Option<AppWindow> {
     });
     let w = ui.as_weak();
     ui.on_action(move |a, k| {
+        let Some(ui) = w.upgrade() else { return };
+        if a == "image" {
+            if let Some((disk, false, offset)) = parse_key(&k)
+                && let Some(at) = with(|m| m.view_disk(disk).and_then(|d| d.by_offset(offset)).map(|p| Target { disk, offset, size: p.size }))
+            {
+                open_save_image(&ui, disk, Some(at));
+            }
+            return;
+        }
+        open_dialog(&ui, &a, &k);
+    });
+    let w = ui.as_weak();
+    ui.on_restore_image(move || {
         if let Some(ui) = w.upgrade() {
-            open_dialog(&ui, &a, &k);
+            open_restore_image(&ui);
         }
     });
     let w = ui.as_weak();
@@ -2197,6 +2395,7 @@ fn build() -> Option<AppWindow> {
         match a.as_str() {
             "convert-style" => open_convert_style(&ui, n as u32),
             "clone" => open_clone(&ui, n as u32),
+            "image" => open_save_image(&ui, n as u32, None),
             "surface" => {
                 with(|m| {
                     m.page = "tools".into();
@@ -2338,6 +2537,18 @@ fn build() -> Option<AppWindow> {
             open_recover(&ui, i.max(0) as usize);
         }
     });
+    ui.on_history_log(|i| {
+        let name = with(|m| m.history.get(i.max(0) as usize).map(|s| s.log.clone())).unwrap_or_default();
+        if let Some(p) = apply::log_path(&name) {
+            rpm_win::system::show_in_explorer(&p);
+        }
+    });
+    let w = ui.as_weak();
+    ui.on_history_restore(move |name| {
+        if let Some(ui) = w.upgrade() {
+            open_restore_table(&ui, &name);
+        }
+    });
     let w = ui.as_weak();
     ui.on_repair_boot(move || {
         if let Some(ui) = w.upgrade() {
@@ -2397,6 +2608,12 @@ fn build() -> Option<AppWindow> {
             ui.set_show_review(false);
         }
         render(&ui);
+    });
+    let w = ui.as_weak();
+    ui.on_resume_move(move || {
+        if let Some(ui) = w.upgrade() {
+            open_resume_move(&ui);
+        }
     });
     let w = ui.as_weak();
     ui.on_dismiss(move || {
@@ -2671,6 +2888,20 @@ pub fn shots(dir: &std::path::Path, english: bool) -> ExitCode {
         with(|m| m.page = "about".into());
         render(&ui);
         shot(&format!("05-about-{tag}"));
+        // history with a sample session: its saved table and log buttons
+        with(|m| {
+            m.page = "history".into();
+            let entries = vec![
+                apply::Entry { title: l!("نقل القسم E:", "Move E:").into(), ok: Some(true), error: String::new(), note: String::new() },
+                apply::Entry { title: l!("توسيع القسم E:", "Grow E:").into(), ok: Some(false), error: "sample".into(), note: String::new() },
+            ];
+            m.history.insert(0, apply::Session { at: update::now(), entries, log: "apply-shot.log".into(), tables: vec!["table-20261218-120000-1-disk1.json".into()] });
+        });
+        render(&ui);
+        shot(&format!("06-history-{tag}"));
+        with(|m| {
+            m.history.remove(0);
+        });
         // space analysis of the data folder's drive, kept short: the user's own profile folder
         with(|m| {
             m.page = "space".into();
