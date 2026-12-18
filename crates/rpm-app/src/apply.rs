@@ -40,6 +40,9 @@ pub struct Step {
     pub op: usize,
     pub done: u64,
     pub total: u64,
+    /// The copy is done and being read back to check it.
+    #[serde(default)]
+    pub verifying: bool,
 }
 
 /// How many apply logs are kept (the oldest go first).
@@ -103,9 +106,9 @@ fn run_logged(plan: &[Op], report: &mut dyn FnMut(Step), data: &Path) -> Outcome
     let mut notes = Vec::new();
     for (i, op) in plan.iter().enumerate() {
         line(&format!("operation {} of {} started", i + 1, plan.len()));
-        report(Step { op: i, done: 0, total: 0 });
+        report(Step { op: i, ..Step::default() });
         let started = std::time::Instant::now();
-        let result = rpm_win::storage::execute(op, &mut |done, total| report(Step { op: i, done, total }));
+        let result = rpm_win::storage::execute(op, &mut |done, total| report(Step { op: i, done, total: total & !rpm_win::raw::VERIFYING, verifying: total & rpm_win::raw::VERIFYING != 0 }));
         let secs = started.elapsed().as_secs_f64();
         match result {
             Ok(note) => {
@@ -334,8 +337,8 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let f = dir.join("result-9.progress.json");
         let mut w = progress_writer(f.clone());
-        w(Step { op: 2, done: 5, total: 10 });
-        assert_eq!(read_progress(&f), Some(Step { op: 2, done: 5, total: 10 }));
+        w(Step { op: 2, done: 5, total: 10, verifying: true });
+        assert_eq!(read_progress(&f), Some(Step { op: 2, done: 5, total: 10, verifying: true }));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

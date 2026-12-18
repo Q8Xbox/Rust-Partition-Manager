@@ -54,7 +54,9 @@ away. Light and dark themes follow the system.
 ### Partitions
 - Create, delete, format, resize (shrink or extend), split
 - Change the drive letter or label, hide and show
-- **Move** a partition along its disk, **copy** it to unallocated space on any disk, **merge** two neighbouring partitions
+- **Move** a partition along its disk, **copy** it to unallocated space on any disk, **merge** two neighbouring partitions. Logical partitions inside an MBR extended partition move, copy and come back too, and their chain of tables is rewritten for them
+- Every copy is **read back and compared** before it counts as done
+- **SSD alignment check:** a partition that does not start on a 4 KiB boundary is marked *Not aligned*, and one click moves it onto one
 - Check and repair (`Repair-Volume`), convert FAT32 to NTFS without data loss, wipe free space
 
 ### Disks
@@ -63,6 +65,8 @@ away. Light and dark themes follow the system.
 - Convert between **MBR and GPT without erasing files** (the system disk through Windows' `mbr2gpt`)
 - **Find and bring back deleted partitions**: quick or deep search for NTFS, exFAT and FAT32 boot sectors in unallocated space
 - Repair the Windows boot files (`bcdboot`)
+- **Erase a whole disk**: zeros written over every sector, or on an SSD the drive's own secure erase (it falls back to zeros when the drive cannot). The disk Windows runs from is refused
+- **A USB drive to install Windows** from a Windows ISO: it boots on UEFI and older BIOS PCs, and an `install.wim` over 4 GB is split to fit FAT32
 
 ### Backups and recovery
 - **Save a disk or a partition to a VHDX image**, and restore it onto a disk. Images grow only as
@@ -72,19 +76,26 @@ away. Light and dark themes follow the system.
   disk a session changed
 - A **detailed log of every apply** (commands run, their output, times, errors, the disks before
   and after), one file per apply, opened from History, to attach when asking for support
+- **Scheduled backups**: a disk or a partition saved to a VHDX image every day or every week, at
+  the hour you choose, keeping the last 2 to 10 images. They run as a Windows scheduled task
+  without anyone signed in, and their settings live in `Program Files`, where only an
+  administrator can change them
 
 ### Insight
 - Disk health as Windows reports it: status, temperature, wear, power-on hours, errors
+- **Health alerts** at start: a disk that reports a problem, runs hot, is nearly worn out, or has
+  new read or write errors since the last check is marked in the menu and on the Disks page
 - Space analysis: the largest folders and files on a drive
 - Surface test: reads every sector and maps any unreadable areas
 - Windows 11 readiness check (TPM, Secure Boot, CPU, memory)
 - A history of everything applied, with its result
 
 ### Accessibility
-- Every control is reachable with **Tab** and works with **Enter** or **Space**, with a visible focus ring
+- Every control is reachable with **Tab** and works with **Enter** or **Space**, with a visible focus ring. In a dialog, Tab stays inside it, and the focused control scrolls into view
 - Named for Narrator and other screen readers: partitions read as list items with their size, the selected one says so, and the status of an apply is announced as it changes
 - **High contrast:** with a Windows contrast theme on, every colour comes from that theme, and outlines replace tints. It follows the setting while the app is open
-- At **150% and 200% display scaling** on a 1920×1080 screen the window still fits: the menu turns to icons and the disk actions move under the disk's name
+- At **150% and 200% display scaling** on a 1920×1080 screen the window still fits: the menu turns to icons
+- With Windows' **Animation effects** turned off, nothing in the app moves
 
 ## Safety model
 
@@ -96,6 +107,7 @@ away. Light and dark themes follow the system.
 | **Least privilege** | Reading needs no administrator rights. Windows asks once, when you apply, for a short-lived helper process. |
 | **Protected partitions** | The running Windows volume, EFI, MSR and dynamic (LDM) disks are guarded. Shrinking never goes below the space in use plus a margin, and also respects the limit Windows reports. |
 | **Raw engine discipline** | Data is copied first and the partition table is written last; if writing the table fails, the old one is restored. Volumes being changed are locked and dismounted, and volumes in use are read from a VSS snapshot. On NTFS only used clusters are copied. A move whose old and new places overlap is copied in the safe direction. |
+| **Copies are verified** | Every piece written by a move, copy or clone is read back and compared with a checksum of the original before the operation counts as done. |
 | **Moves survive a power cut** | A move keeps a progress journal, saved only at points from which copying again is safe, and the partition carries a type Windows leaves alone until the move ends. After a power cut or an error the app offers to finish the move from where it stopped. |
 | **Tables saved first** | Before any change, the partition table of every disk the plan touches is saved; one click puts it back. |
 | **BitLocker** | Encrypted volumes are recognised (without administrator rights, and again from the boot sector at apply time) and are never moved, copied or cloned sector by sector. |
@@ -103,14 +115,14 @@ away. Light and dark themes follow the system.
 > **Tested on real disks:** `tools/test-vhdx.ps1` attaches two VHDX files as disks and runs the
 > app's own code on them (create, move, a move cut part-way and finished, a table restored after
 > a delete, copy, clone, images saved and restored, GPT/MBR conversion, a lost partition
-> recovered), checking every file byte by byte after each step. It asks once for administrator
+> recovered, a misaligned partition aligned, logical partitions moved, a disk erased), checking
+> every file byte by byte after each step. It asks once for administrator
 > permission and touches no other disk. Keep backups of important data all the same.
 
 ### Not supported, by design
 - Moving the running Windows partition (it needs Windows stopped, e.g. WinPE)
 - Resizing FAT, exFAT or Ext file systems (Windows cannot, and doing it by hand risks data)
 - Building WinPE boot media (needs the Windows ADK)
-- Move, copy and recover on disks that contain an MBR extended partition
 
 ## Requirements
 
@@ -182,7 +194,7 @@ Interface screenshots without opening a window:
 | Check | How | What it covers |
 |---|---|---|
 | Build, Clippy and unit tests | [GitHub Actions](.github/workflows/ci.yml), on every push and pull request | the planner, scripts, tables, journals, crash reports |
-| Screen check | `tools\check-screens.ps1` (also run by the release script) | 66 screens drawn with sample disks: English and Arabic, light, dark and high contrast, 150% and 200% scaling. Each is compared with its approved image in `crates/rpm-app/tests/screens`; changes are marked in red under `target\screens`. Approve an intended change with `-Accept`. |
+| Screen check | `tools\check-screens.ps1` (also run by the release script) | 110 screens drawn with sample disks: English and Arabic, light, dark and high contrast, 150% and 200% scaling. Each is compared with its approved image in `crates/rpm-app/tests/screens`; changes are marked in red under `target\screens`. Approve an intended change with `-Accept`. |
 | Real disks | `tools\test-vhdx.ps1` (administrator) | every raw operation on two VHDX disks, files checked byte by byte |
 
 ## Project layout
@@ -238,19 +250,25 @@ The bundled IBM Plex Sans Arabic fonts are licensed under the SIL Open Font Lice
 
 - **إدارة الأقسام:**
   - إنشاء الأقسام وحذفها وتنسيقها وتغيير حجمها وتقسيمها.
-  - نقلها ونسخها ودمجها.
+  - نقلها ونسخها ودمجها، ومنها الأقسام المنطقية داخل القسم الممتد في MBR.
+  - كل نسخة تُقرأ بعد كتابتها وتُقارَن بالأصل قبل أن تُعد منتهية.
+  - فحص محاذاة أقراص SSD: القسم الذي لا يبدأ على حد 4 كيلوبايت يُعلَّم «غير محاذى»، ويُنقل إلى موضع صحيح بنقرة.
   - تغيير الحرف والاسم، والإخفاء والإظهار.
 - **الأقراص:**
   - استنساخ قرص كامل.
   - التحويل بين MBR و GPT دون مسح الملفات.
   - البحث عن الأقسام المحذوفة واستعادتها.
   - إصلاح ملفات الإقلاع.
+  - مسح قرص كامل بالأصفار، أو بالمسح الآمن الذي تنفذه أقراص SSD بنفسها، مع رفض قرص Windows الحالي.
+  - إنشاء قرص USB لتثبيت Windows من ملف ISO، يقلع على UEFI وعلى BIOS القديم.
 - **النسخ الاحتياطي:**
   - حفظ قرص أو قسم في ملف صورة VHDX واستعادته.
   - حفظ جدول الأقسام تلقائيًا قبل كل تطبيق، مع زر «استعادة الجدول» في السجل.
   - سجل تفصيلي لكل عملية تطبيق (الأوامر والأوقات والأخطاء) يُرفق عند طلب الدعم.
+  - نسخ احتياطي مجدول إلى صور VHDX يوميًا أو أسبوعيًا، مع الاحتفاظ بآخر عدد تختاره من النسخ.
 - **الفحص والمعلومات:**
   - صحة الأقراص، وتحليل المساحة، وفحص سطح القرص.
+  - تنبيهات صحة الأقراص عند التشغيل: مشكلة يبلغ عنها القرص، أو حرارة عالية، أو اهتراء، أو أخطاء قراءة وكتابة جديدة.
   - فحص التوافق مع Windows 11.
 - **الأمان:**
   - كل تغيير يدخل خطة تُراجع وتُحاكى قبل التنفيذ، ويُعاد التحقق منها لحظة التطبيق.
@@ -259,7 +277,7 @@ The bundled IBM Plex Sans Arabic fonts are licensed under the SIL Open Font Lice
   - أقسام BitLocker المشفّرة لا تُنسخ ولا تُنقل قطاعًا قطاعًا.
   - لا يُثبَّت أي برنامج تشغيل نواة.
 - **سهولة الوصول:**
-  - كل عنصر يُبلغ بمفتاح Tab ويعمل بـ Enter أو المسافة، مع إطار يبيّن موضع التركيز.
+  - كل عنصر يُبلغ بمفتاح Tab ويعمل بـ Enter أو المسافة، مع إطار يبيّن موضع التركيز. داخل النوافذ الحوارية يبقى التنقل فيها.
   - يقرأ الراوي (Narrator) أسماء العناصر وحالة التطبيق أولًا بأول.
   - يتبع وضع التباين العالي في Windows، ويتسع للشاشة عند تكبيرها 150% و200%.
 - **تقارير الأعطال:** إن أُغلق البرنامج بشكل غير متوقع يُحفظ تقرير في جهازك فقط، مع زر «انسخ التقرير» للصقه في بلاغ على GitHub. لا يُرسل شيء تلقائيًا.

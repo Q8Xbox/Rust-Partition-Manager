@@ -28,8 +28,12 @@ use windows::Win32::System::IO::{DeviceIoControl, OVERLAPPED};
 use windows::Win32::System::Ioctl::*;
 use windows::core::{GUID, HSTRING};
 
-/// Called with (bytes done, bytes in all) while data are copied.
+/// Called with (bytes done, bytes in all) while data are copied. While a copy is read back and
+/// checked, `bytes in all` carries the `VERIFYING` bit.
 pub type Progress<'a> = &'a mut dyn FnMut(u64, u64);
+
+/// Set in the total passed to `Progress` while a copy is being checked.
+pub const VERIFYING: u64 = 1 << 63;
 
 /// Bytes read and written at a time.
 const CHUNK: u64 = 8 * MIB;
@@ -203,6 +207,9 @@ fn copy_pieces(src: &Device, src_base: u64, dst: &Device, dst_base: u64, pieces:
     let mut saved_at = std::time::Instant::now();
     // the source stretch the pieces since the last checkpoint came from
     let mut batch: Option<(u64, u64)> = None;
+    // a checksum of every piece as it was read, to check the copy against afterwards (the source
+    // may be gone by then: a move over itself writes over it)
+    let mut sums: Vec<(u64, u64, u32)> = Vec::with_capacity(pieces.len());
     progress(0, total);
     for &(o, n) in pieces {
         if let Some(j) = journal.as_mut() {
@@ -232,6 +239,7 @@ fn copy_pieces(src: &Device, src_base: u64, dst: &Device, dst_base: u64, pieces:
         }
         let b = buf.get(n);
         read_at(src, src_base + o, b)?;
+        sums.push((o, n, crc32fast::hash(b)));
         write_at(dst, dst_base + o, b)?;
         done += n;
         if last.elapsed().as_millis() >= 250 {
@@ -240,10 +248,45 @@ fn copy_pieces(src: &Device, src_base: u64, dst: &Device, dst_base: u64, pieces:
         }
     }
     unsafe { FlushFileBuffers(dst.0) }.map_err(|e| e.message())?;
+    verify(dst, dst_base, &sums, &mut buf, progress)?;
     if let Some(j) = journal.as_mut() {
         (j.save)(done)?;
     }
     progress(total, total);
+    Ok(())
+}
+
+/// Read back what was written and compare it with what was read. The device is opened without
+/// Windows' cache, so this reads the disk itself.
+fn verify(dst: &Device, dst_base: u64, sums: &[(u64, u64, u32)], buf: &mut Buf, progress: Progress) -> Result<(), String> {
+    let total: u64 = sums.iter().map(|s| s.1).sum();
+    let started = std::time::Instant::now();
+    let mut last = started;
+    let mut done = 0u64;
+    progress(0, total | VERIFYING);
+    for &(o, n, sum) in sums {
+        let b = buf.get(n);
+        read_at(dst, dst_base + o, b)?;
+        #[cfg(test)]
+        tests::spoil(dst_base + o, b);
+        if crc32fast::hash(b) != sum {
+            let e = format!(
+                "the copy does not match the original at byte {} of the destination ({n} bytes from there). The disk may be failing: check its health before using this partition",
+                dst_base + o
+            );
+            crate::log::line(&format!("verification failed: {e}"));
+            return Err(e);
+        }
+        done += n;
+        if last.elapsed().as_millis() >= 250 {
+            last = std::time::Instant::now();
+            progress(done, total | VERIFYING);
+        }
+    }
+    if total > 0 {
+        let secs = started.elapsed().as_secs_f64().max(0.001);
+        crate::log::line(&format!("verified {total} bytes in {} pieces in {secs:.1} s: the copy matches", sums.len()));
+    }
     Ok(())
 }
 
@@ -568,6 +611,7 @@ pub fn execute(op: &Op, progress: Progress) -> Result<String, String> {
         Op::ResumeMove { disk, from, to, size } => resume_move(*disk, *from, *to, *size, progress),
         Op::SaveImage { disk, part, path } => save_image(*disk, part.as_ref(), path, progress),
         Op::RestoreImage { path, disk, size } => restore_image(path, *disk, *size, progress),
+        Op::EraseDisk { disk, size, firmware } => erase_disk(*disk, *size, *firmware, progress),
         _ => Err("not a disk-engine operation".into()),
     }
 }
@@ -708,9 +752,8 @@ fn run_move(dev: &Device, j: &mut MoveJournal, journaled: bool, progress: Progre
     e.gpt_type = j.gpt_type;
     e.attributes = j.attributes;
     e.mbr_type = j.mbr_type;
-    if table.style == Style::Mbr {
-        e.hidden_sectors = u32::try_from(j.to / sector).map_err(|_| "past the reach of MBR")?;
-    }
+    // MBR: the sector counts, and for a logical partition its extended table, follow it
+    table.chain(sector)?;
     if let Err(e) = write_layout(dev, &table) {
         let _ = write_layout(dev, &old);
         return Err(e);
@@ -941,9 +984,12 @@ fn clone_inner(src: u32, dst: u32, keep_identity: bool, progress: Progress) -> R
         let len = (first - sector).min(MIB);
         copy(&s_dev, sector, &d_dev, sector, &[(0, len)], false, &mut |_, _| {})?;
     }
-    let total: u64 = sd.partitions.iter().map(|p| p.size).sum();
+    // an extended partition is copied as its logical partitions; Windows writes its extended
+    // tables with the partition table
+    let parts: Vec<&Partition> = sd.partitions.iter().filter(|p| p.kind != Kind::Extended).collect();
+    let total: u64 = parts.iter().map(|p| p.size).sum();
     let mut before = 0u64;
-    for p in &sd.partitions {
+    for p in parts {
         let s = source(src, p)?;
         let mut report = |d: u64, t: u64| progress(before + d * p.size / t.max(1), total);
         copy(s.dev(), s.base, &d_dev, p.offset, &s.ranges, false, &mut report)?;
@@ -954,8 +1000,8 @@ fn clone_inner(src: u32, dst: u32, keep_identity: bool, progress: Progress) -> R
     }
     // the table last
     let mut t = source_table.clone();
-    t.entries.retain(|e| e.length > 0 && (t.style == Style::Gpt || e.mbr_type != 0));
     if t.style == Style::Gpt {
+        t.entries.retain(|e| e.length > 0);
         // the usable range is the destination's own, as Windows laid out its new table
         t.usable_start = blank.usable_start;
         t.usable_length = blank.usable_length;
@@ -966,8 +1012,12 @@ fn clone_inner(src: u32, dst: u32, keep_identity: bool, progress: Progress) -> R
                 e.gpt_id = new_id();
             }
         }
-    } else if !keep_identity {
-        t.signature = new_signature();
+    } else {
+        // MBR's slots stay in their groups of four
+        t.chain(sector)?;
+        if !keep_identity {
+            t.signature = new_signature();
+        }
     }
     write_layout(&d_dev, &t)?;
     if sd.style == Style::Mbr {
@@ -1034,6 +1084,112 @@ fn restore_image(path: &str, disk: u32, size: u64, progress: Progress) -> Result
     // while the image was attached it had the same identity: Windows may have set one aside
     let _ = storage::run(&script::bring_online(disk));
     Ok(String::new())
+}
+
+// ------------------------------------------------------------------ erasing a disk
+
+/// STORAGE_SANITIZE_METHOD values for IOCTL_STORAGE_REINITIALIZE_MEDIA.
+const SANITIZE_BLOCK_ERASE: u32 = 1;
+const SANITIZE_CRYPTO_ERASE: u32 = 2;
+
+/// Erase a whole disk: its volumes are locked and dismounted, its table goes, then the disk's
+/// controller sanitizes it (when asked and able) or zeros are written over every sector. The
+/// note says which: "firmware", "zeros", or "zeros-instead" (the controller could not).
+fn erase_disk(disk: u32, size: u64, firmware: bool, progress: Progress) -> Result<String, String> {
+    let (all, _) = disks::read();
+    ops::erasable(&all, disk).map_err(|_| "Windows starts from this disk, so it is never erased".to_string())?;
+    let d = all.into_iter().find(|d| d.number == disk).ok_or_else(|| format!("disk {disk} is not there"))?;
+    if d.size != size {
+        return Err(format!("disk {disk} is not the disk that was chosen (its size changed)"));
+    }
+    let mut locks = Vec::new();
+    for p in &d.partitions {
+        if let Some(path) = p.volume.as_ref().map(|v| v.path.clone()).filter(|s| !s.is_empty()) {
+            let l = lock(&path, &volume_name(p))?;
+            l.dismount();
+            locks.push(l);
+        }
+    }
+    let dev = open(&disk_path(disk), true)?;
+    let sector = sector_size(&dev)?;
+    crate::log::line(&format!("erasing disk {disk} ({} bytes, {} partitions)", d.size, d.partitions.len()));
+    // no table: Windows has nothing to mount while the sectors go
+    control(&dev, IOCTL_DISK_DELETE_DRIVE_LAYOUT, None).map_err(|e| format!("removing the partition table: {e}"))?;
+    let _ = control(&dev, IOCTL_DISK_UPDATE_PROPERTIES, None);
+    let mut note = "zeros";
+    if firmware {
+        progress(0, 0);
+        match sanitize(&dev, d.size, sector) {
+            Ok(how) => {
+                crate::log::line(&format!("the disk's controller erased it ({how})"));
+                note = "firmware";
+            }
+            Err(e) => {
+                crate::log::line(&format!("the disk's controller did not erase it ({e}); writing zeros instead"));
+                note = "zeros-instead";
+            }
+        }
+    }
+    if note != "firmware" {
+        write_zeros(&dev, d.size, progress)?;
+    }
+    drop(locks);
+    let _ = control(&dev, IOCTL_DISK_UPDATE_PROPERTIES, None);
+    let _ = storage::run(&script::settle(disk, 0, None));
+    Ok(note.into())
+}
+
+/// Ask the controller to sanitize the disk: a cryptographic erase first (it throws away the key
+/// the data were stored with, in seconds), else a block erase. A sample of the disk is read
+/// before and after: if it did not change, the controller said yes without doing it.
+fn sanitize(dev: &Device, size: u64, sector: u64) -> Result<&'static str, String> {
+    let at = MIB.min(size.saturating_sub(MIB) / sector * sector);
+    let mut before = Buf::new(MIB);
+    read_at(dev, at, before.get(MIB))?;
+    let sample = before.get(MIB).to_vec();
+    let mut last = String::new();
+    for (method, name) in [(SANITIZE_CRYPTO_ERASE, "cryptographic erase"), (SANITIZE_BLOCK_ERASE, "block erase")] {
+        let mut b = [0u8; 16];
+        b[0..4].copy_from_slice(&16u32.to_le_bytes()); // Version
+        b[4..8].copy_from_slice(&16u32.to_le_bytes()); // Size
+        b[8..12].copy_from_slice(&3600u32.to_le_bytes()); // TimeoutInSeconds
+        b[12..16].copy_from_slice(&method.to_le_bytes()); // SanitizeMethod (the low 4 bits)
+        match control(dev, IOCTL_STORAGE_REINITIALIZE_MEDIA, Some(&b)) {
+            Ok(()) => {
+                let mut after = Buf::new(MIB);
+                read_at(dev, at, after.get(MIB))?;
+                if sample.iter().any(|&x| x != 0) && *after.get(MIB) == sample[..] {
+                    return Err(format!("{name} was accepted, but the data are still there"));
+                }
+                return Ok(name);
+            }
+            Err(e) => last = format!("{name}: {e}"),
+        }
+    }
+    Err(last)
+}
+
+/// Zeros over every sector, start to end.
+fn write_zeros(dev: &Device, size: u64, progress: Progress) -> Result<(), String> {
+    let started = std::time::Instant::now();
+    let mut buf = Buf::new(CHUNK);
+    let mut last = started;
+    let mut done = 0u64;
+    progress(0, size);
+    while done < size {
+        let n = CHUNK.min(size - done);
+        write_at(dev, done, buf.get(n))?;
+        done += n;
+        if last.elapsed().as_millis() >= 250 {
+            last = std::time::Instant::now();
+            progress(done, size);
+        }
+    }
+    unsafe { FlushFileBuffers(dev.0) }.map_err(|e| e.message())?;
+    let secs = started.elapsed().as_secs_f64().max(0.001);
+    crate::log::line(&format!("wrote zeros over {size} bytes in {secs:.1} s ({:.0} MB/s)", size as f64 / secs / 1e6));
+    progress(size, size);
+    Ok(())
 }
 
 fn recover(disk: u32, offset: u64, size: u64, fs: Fs, letter: Option<char>) -> Result<String, String> {
@@ -1305,6 +1461,49 @@ mod tests {
             }
             None => false,
         })
+    }
+
+    thread_local! {
+        /// A destination byte that reads back wrong (None: every byte reads back as written).
+        static SPOIL: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    }
+
+    /// Called on every piece read back by `verify`: the spoiled byte, if inside, reads wrong.
+    pub(super) fn spoil(at: u64, b: &mut [u8]) {
+        if let Some(x) = SPOIL.with(|s| s.get())
+            && x >= at
+            && x < at + b.len() as u64
+        {
+            b[(x - at) as usize] ^= 0x55;
+        }
+    }
+
+    #[test]
+    fn a_copy_that_reads_back_wrong_stops_before_it_counts_as_done() {
+        let file = std::env::temp_dir().join(format!("rpm-verify-{}.bin", std::process::id()));
+        let mut image = vec![0u8; 8 * MIB as usize];
+        for (i, b) in image[..2 * MIB as usize].iter_mut().enumerate() {
+            *b = pattern(i as u64);
+        }
+        std::fs::write(&file, &image).unwrap();
+        let dev = open(file.to_str().unwrap(), true).unwrap();
+        let list = pieces(&[(0, 2 * MIB)], 512 * 1024, false);
+        let mut phases = Vec::new();
+        copy_pieces(&dev, 0, &dev, 4 * MIB, &list, 2 * MIB, None, &mut |_, t| phases.push(t & VERIFYING != 0)).unwrap();
+        assert!(phases.contains(&true), "the check reports its progress");
+        SPOIL.with(|s| s.set(Some(4 * MIB + 1_500_000)));
+        let mut saved = None;
+        let mut save = |d: u64| {
+            saved = Some(d);
+            Ok(())
+        };
+        let e = copy_pieces(&dev, 0, &dev, 4 * MIB, &list, 2 * MIB, Some(Checkpoints { skip: 0, span: u64::MAX, save: &mut save }), &mut |_, _| {}).unwrap_err();
+        SPOIL.with(|s| s.set(None));
+        // the piece that holds the bad byte is named, and the journal never says "all done"
+        assert!(e.contains(&format!("byte {}", 4 * MIB + 1024 * 1024)), "{e}");
+        assert_ne!(saved, Some(2 * MIB));
+        drop(dev);
+        let _ = std::fs::remove_file(&file);
     }
 
     fn pattern(offset: u64) -> u8 {

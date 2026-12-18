@@ -13,6 +13,8 @@
 mod lang;
 
 mod apply;
+mod alerts;
+mod backup;
 mod crash;
 mod tables;
 mod cli;
@@ -22,6 +24,7 @@ mod surface;
 mod text;
 mod ui;
 mod update;
+mod usb;
 #[cfg(test)]
 mod vhdx_tests;
 
@@ -45,6 +48,9 @@ fn main() -> ExitCode {
         Some("--surface") => "surface test helper",
         Some("--recover") => "partition search helper",
         Some("--install-update") => "update installer",
+        Some("--backup") => "scheduled backup",
+        Some("--usb") => "USB installer helper",
+        Some("--backups") => "backup schedule helper",
         Some("--test-panic") => "test",
         Some(_) => "command line",
     });
@@ -52,6 +58,9 @@ fn main() -> ExitCode {
         Some("--apply") => apply::helper(&args[1..]),
         Some("--surface") => surface::helper(&args[1..]),
         Some("--recover") => recover::helper(&args[1..]),
+        Some("--backup") => backup::run_helper(&args[1..]),
+        Some("--usb") => usb::helper(&args[1..]),
+        Some("--backups") => backup::save_helper(&args[1..]),
         Some("--install-update") => match (args.get(1), args.get(2), args.get(3)) {
             (Some(raw), Some(sig), Some(file)) => match update::install_verified(raw, sig, std::path::Path::new(file)) {
                 Ok(_) => ExitCode::SUCCESS,

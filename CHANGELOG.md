@@ -6,6 +6,30 @@ All notable changes to Rust Partition Manager. The format follows
 
 ## [Unreleased]
 
+### Added
+- **Scheduled backups:** a disk or a partition saved to a VHDX image every day or every week,
+  keeping the last 2 to 10 images. They run as a Windows scheduled task, and their settings are
+  kept in `Program Files`, where only an administrator can change them. Tools shows each job's
+  last run, and **Run now** starts one at once.
+- **A USB drive to install Windows** from a Windows ISO, bootable on UEFI and BIOS PCs. An
+  `install.wim` over 4 GB is split so it fits on FAT32.
+- **Erase a whole disk:** zeros over every sector, or the SSD's own secure erase with a fall-back
+  to zeros. It needs a second confirmation, and the disk Windows runs from is refused.
+- **Health alerts** checked at start: a disk reporting a problem, running hot, nearly worn out,
+  or with new read or write errors since the last check is marked in the menu and on Disks.
+- **SSD alignment check:** a partition that does not start on a 4 KiB boundary is marked
+  *Not aligned*, with one click to move it onto one.
+- Every move, copy and clone reads back what it wrote and compares it with the original before
+  it counts as done.
+- Logical partitions inside an MBR extended partition can be moved, copied, recovered, cloned
+  and saved to an image; their chain of tables is rewritten for them.
+- With Windows' Animation effects turned off, nothing in the app moves.
+
+### Changed
+- In a dialog, Tab stays inside the dialog, and the focused control scrolls into view.
+- Disk actions always sit on their own row under the disk's name.
+- The screen check now covers 110 screens.
+
 ## [0.2.4] - 2026-12-18
 
 ### Added

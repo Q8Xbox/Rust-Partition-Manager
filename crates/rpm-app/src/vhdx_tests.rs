@@ -1,7 +1,9 @@
 //! Real disks, made for the test: VHDX files attached as disks, changed through the same code
 //! the app runs when it applies a plan, with every file checked byte by byte after each change
 //! (create, move, a move cut part-way and finished, a table restored after a delete, copy,
-//! clone, disk and partition images saved and restored, GPT/MBR conversion, a lost partition).
+//! clone, disk and partition images saved and restored, GPT/MBR conversion, a lost partition,
+//! a misaligned partition aligned, a logical partition moved inside its extended partition,
+//! a whole disk erased).
 //! Needs administrator rights, so it is left out of a plain `cargo test`;
 //! tools/test-vhdx.ps1 builds it and runs it elevated (one permission prompt).
 
@@ -106,18 +108,43 @@ fn free_letters() -> Vec<char> {
     ('M'..='Y').rev().filter(|l| !used.contains(l) && !Path::new(&format!("{l}:\\")).exists()).collect()
 }
 
-/// The letter Windows gave the data partition of disk `n`, once it has mounted it.
+/// The letter Windows gave disk `n`'s partition holding the test files, once it has mounted it.
 fn mounted(n: u32) -> char {
     let until = Instant::now() + Duration::from_secs(20);
     loop {
-        if let Some(l) = disk(n).partitions.iter().find(|p| p.kind == Kind::Basic).and_then(|p| p.letter())
-            && Path::new(&format!("{l}:\\rpm-test")).is_dir()
-        {
+        if let Some(l) = disk(n).partitions.iter().filter(|p| p.kind == Kind::Basic).filter_map(|p| p.letter()).find(|l| Path::new(&format!("{l}:\\rpm-test")).is_dir()) {
             return l;
         }
         assert!(Instant::now() < until, "disk {n}'s data partition did not come back with its files: {:?}", disk(n).partitions);
         std::thread::sleep(Duration::from_millis(300));
     }
+}
+
+/// Run diskpart commands on disk `n`: the test's way to make layouts the app itself would not.
+fn diskpart(n: u32, commands: &str) {
+    let script = format!("select disk {n}\r\n{commands}\r\n");
+    let s = script.replace('\'', "''");
+    ps(&format!(
+        "$f = [IO.Path]::GetTempFileName()\n\
+         Set-Content $f '{s}' -Encoding ASCII\n\
+         $o = diskpart /s $f; Remove-Item $f\n\
+         if ($LASTEXITCODE -ne 0) {{ throw ($o -join ' ') }}"
+    ));
+}
+
+/// The log an apply wrote.
+fn log_text(o: &Outcome) -> String {
+    std::fs::read_to_string(data().join("logs").join(&o.log)).unwrap_or_default()
+}
+
+/// `len` bytes of disk `n` from `offset`, read straight from the disk.
+fn raw_bytes(n: u32, offset: u64, len: usize) -> Vec<u8> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(format!("\\\\.\\PhysicalDrive{n}")).expect("open the disk");
+    f.seek(SeekFrom::Start(offset)).unwrap();
+    let mut b = vec![0u8; len];
+    f.read_exact(&mut b).unwrap();
+    b
 }
 
 // ------------------------------------------------------------------ files
@@ -255,7 +282,8 @@ fn vhdx_end_to_end() {
     let p = data_part(a.disk);
     run(&[Op::Initialize { disk: b.disk }]);
     let start_b = first_free(b.disk);
-    run(&[Op::Copy { at: target(&p, a.disk), disk: b.disk, offset: start_b, letter: Some(lb) }]);
+    let o = run(&[Op::Copy { at: target(&p, a.disk), disk: b.disk, offset: start_b, letter: Some(lb) }]);
+    assert!(log_text(&o).contains("the copy matches"), "a copy is read back and compared: {}", o.log);
     check(mounted(b.disk), "copied onto the second disk");
     check(mounted(a.disk), "the original after the copy");
 
@@ -309,6 +337,66 @@ fn vhdx_end_to_end() {
     assert_eq!((found.size, found.fs), (q.size, Fs::Ntfs));
     run(&[Op::Recover { disk: b.disk, offset: found.offset, size: found.size, fs: found.fs, letter: Some(lb) }]);
     check(mounted(b.disk), "recovered after a delete");
+
+    // 9. a partition that does not start on a 4 KiB boundary is moved onto one
+    diskpart(b.disk, &format!("clean\r\nconvert gpt\r\ncreate partition primary size=1024 offset=65537 align=1\r\nformat fs=ntfs quick label=ALIGN\r\nassign letter={lb}"));
+    let p = data_part(b.disk);
+    assert!(p.misaligned(), "diskpart put it at {} bytes", p.offset);
+    fill(mounted(b.disk));
+    let (disks, elsewhere) = rpm_win::disks::read();
+    let op = rpm_core::ops::align_move(&disks, &elsewhere, b.disk, p.offset).expect("a misaligned partition can be aligned");
+    run(&[op]);
+    let q = data_part(b.disk);
+    assert!(!q.misaligned() && q.size == p.size, "aligned: {q:?}");
+    check(mounted(b.disk), "aligned");
+
+    // 10. logical partitions: the chain Windows wrote is read back unchanged, and a logical
+    // partition moves inside its extended partition while the one after it stays put
+    let lc = letters[2];
+    diskpart(
+        b.disk,
+        &format!(
+            "clean\r\nconvert mbr\r\ncreate partition extended\r\ncreate partition logical size=1024\r\nformat fs=ntfs quick label=FIRST\r\nassign letter={lb}\r\n\
+             create partition logical size=512 offset=2621440\r\nformat fs=ntfs quick label=SECOND\r\nassign letter={lc}"
+        ),
+    );
+    let saved = rpm_win::raw::save_table(b.disk).expect("the table");
+    let windows = rpm_core::table::Layout::parse(&rpm_core::update::base64_decode(&saved.layout).unwrap()).expect("a table");
+    let mut ours = windows.clone();
+    ours.chain(saved.sector).expect("the chain");
+    assert_eq!(ours, windows, "the chain rebuilt from Windows' own table differs from it");
+    let logical = |label: &str| disk(b.disk).partitions.into_iter().find(|q| q.logical && q.volume.as_ref().is_some_and(|v| v.label == label)).unwrap_or_else(|| panic!("the logical partition {label}: {:?}", disk(b.disk).partitions));
+    fill(lb);
+    std::fs::write(format!("{lc}:\\second.txt"), "still here").unwrap();
+    let second = logical("SECOND");
+    let p = logical("FIRST");
+    run(&[Op::Move { at: target(&p, b.disk), new_offset: p.offset + 256 * MIB }]);
+    check(mounted(b.disk), "a logical partition moved 256 MiB on");
+    assert_eq!(logical("FIRST").offset, p.offset + 256 * MIB);
+    let p = logical("FIRST");
+    run(&[Op::Move { at: target(&p, b.disk), new_offset: p.offset - 128 * MIB }]);
+    check(mounted(b.disk), "and moved 128 MiB back");
+    let after = logical("SECOND");
+    assert_eq!((after.offset, after.size), (second.offset, second.size), "the next logical partition stayed where it was");
+    let l = after.letter().expect("the second logical partition keeps a letter");
+    assert_eq!(std::fs::read_to_string(format!("{l}:\\second.txt")).unwrap(), "still here");
+    say("the next logical partition is untouched");
+
+    // 11. the whole disk erased (a virtual disk has no firmware erase, so zeros are written)
+    let was = logical("FIRST");
+    let size = disk(b.disk).size;
+    let o = run(&[Op::EraseDisk { disk: b.disk, size, firmware: true }]);
+    say(&format!("erased: {:?}", o.notes));
+    let d = disk(b.disk);
+    assert!(d.style == Style::Raw && d.partitions.is_empty(), "nothing is left: {d:?}");
+    if o.notes.iter().any(|n| n.contains("zeros")) {
+        for at in [0, was.offset, was.offset + 200 * MIB, size - MIB] {
+            assert!(raw_bytes(b.disk, at, MIB as usize).iter().all(|&x| x == 0), "byte {at} on was not zeroed");
+        }
+        say("erased: every sampled place reads zeros");
+    } else {
+        assert!(o.notes.iter().any(|n| n.contains("firmware")), "the erase says how it was done: {:?}", o.notes);
+    }
 
     drop((a, b));
     say("all real-disk checks passed");

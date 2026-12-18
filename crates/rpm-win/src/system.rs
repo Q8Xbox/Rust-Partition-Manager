@@ -164,6 +164,15 @@ pub fn attach_console() {
 /// Blocking: call it from a thread of its own (it sets that thread up for COM). The dialog
 /// belongs to the window in front, so it stays on top of it.
 pub fn pick_image(save: bool, title: &str, suggested: &str) -> Option<std::path::PathBuf> {
+    pick_file(save, title, suggested, "VHDX", "vhdx")
+}
+
+/// Windows' own file dialog for an ISO file to open. Blocking, as `pick_image`.
+pub fn pick_iso(title: &str) -> Option<std::path::PathBuf> {
+    pick_file(false, title, "", "ISO", "iso")
+}
+
+fn pick_file(save: bool, title: &str, suggested: &str, kind: &str, ext: &str) -> Option<std::path::PathBuf> {
     use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree};
     use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
     use windows::Win32::UI::Shell::*;
@@ -175,9 +184,10 @@ pub fn pick_image(save: bool, title: &str, suggested: &str) -> Option<std::path:
         } else {
             CoCreateInstance::<_, IFileOpenDialog>(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?.cast().ok()?
         };
-        let filter = [COMDLG_FILTERSPEC { pszName: w!("VHDX"), pszSpec: w!("*.vhdx") }];
+        let (name, spec, default) = (HSTRING::from(kind), HSTRING::from(format!("*.{ext}")), HSTRING::from(ext));
+        let filter = [COMDLG_FILTERSPEC { pszName: windows::core::PCWSTR(name.as_ptr()), pszSpec: windows::core::PCWSTR(spec.as_ptr()) }];
         dlg.SetFileTypes(&filter).ok()?;
-        dlg.SetDefaultExtension(w!("vhdx")).ok()?;
+        dlg.SetDefaultExtension(&default).ok()?;
         dlg.SetTitle(&HSTRING::from(title)).ok()?;
         if save && !suggested.is_empty() {
             dlg.SetFileName(&HSTRING::from(suggested)).ok()?;
@@ -191,6 +201,32 @@ pub fn pick_image(save: bool, title: &str, suggested: &str) -> Option<std::path:
         CoTaskMemFree(Some(path.0 as *const _));
         text.map(std::path::PathBuf::from)
     }
+}
+
+/// Windows' own folder picker. Blocking: call it from a thread of its own.
+pub fn pick_folder(title: &str) -> Option<std::path::PathBuf> {
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree};
+    use windows::Win32::UI::Shell::*;
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let dlg: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        dlg.SetTitle(&HSTRING::from(title)).ok()?;
+        dlg.SetOptions(dlg.GetOptions().ok()? | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST).ok()?;
+        let owner = windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow();
+        dlg.Show(Some(owner)).ok()?;
+        let path = dlg.GetResult().ok()?.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let text = path.to_string().ok();
+        CoTaskMemFree(Some(path.0 as *const _));
+        text.map(std::path::PathBuf::from)
+    }
+}
+
+/// Windows' "Animation effects" setting (Settings, Accessibility, Visual effects).
+pub fn animations_on() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW};
+    let mut on = windows::core::BOOL(1);
+    let ok = unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some(&mut on as *mut _ as *mut c_void), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)) }.is_ok();
+    !ok || on.as_bool()
 }
 
 /// The disk size an image file holds (no administrator rights needed).

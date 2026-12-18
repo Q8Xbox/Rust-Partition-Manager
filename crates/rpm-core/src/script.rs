@@ -202,7 +202,15 @@ Write-Output 'RESULT=boot'
             );
         }
         // carried out by the raw-disk engine (rpm-win::raw), not by a script
-        Op::Move { .. } | Op::Copy { .. } | Op::CloneDisk { .. } | Op::Recover { .. } | Op::RestoreTable { .. } | Op::ResumeMove { .. } | Op::SaveImage { .. } | Op::RestoreImage { .. } => {
+        Op::Move { .. }
+        | Op::Copy { .. }
+        | Op::CloneDisk { .. }
+        | Op::Recover { .. }
+        | Op::RestoreTable { .. }
+        | Op::ResumeMove { .. }
+        | Op::SaveImage { .. }
+        | Op::RestoreImage { .. }
+        | Op::EraseDisk { .. } => {
             s.push_str("throw 'This operation runs in the disk engine, not in PowerShell.'\n");
         }
     }
@@ -385,6 +393,40 @@ pub fn image_attach(path: &str) -> String {
     wrap(&body)
 }
 
+/// Attach an ISO file read-only and print its drive letter (RESULT=E).
+pub fn iso_mount(path: &str) -> String {
+    wrap(&format!(
+        "$img = {}\nif (-not (Test-Path -LiteralPath $img)) {{ throw 'The ISO file is not there.' }}\n\
+         $v = Mount-DiskImage -ImagePath $img -StorageType ISO -Access ReadOnly -PassThru | Get-Volume\n\
+         for ($i = 0; $i -lt 10 -and -not $v.DriveLetter; $i++) {{ Start-Sleep -Milliseconds 500; $v = Get-DiskImage -ImagePath $img | Get-Volume }}\n\
+         if (-not $v.DriveLetter) {{ throw 'Windows gave the ISO no drive letter.' }}\n\
+         \"RESULT=$($v.DriveLetter)\"\n",
+        quote(path)
+    ))
+}
+
+pub fn iso_dismount(path: &str) -> String {
+    wrap(&format!("Dismount-DiskImage -ImagePath {} | Out-Null\n", quote(path)))
+}
+
+/// Make a disk boot Windows' installer: everything on it goes, then one active FAT32 partition
+/// of `size` bytes on an MBR table (it starts on both BIOS and UEFI PCs). Prints its letter.
+pub fn usb_prepare(disk: u32, size: u64, label: &str) -> String {
+    let size = align_down(size);
+    wrap(&format!(
+        "$n = {disk}\n\
+         try {{ Clear-Disk -Number $n -RemoveData -RemoveOEM -Confirm:$false }} catch {{ }}\n\
+         if ((Get-Disk -Number $n).PartitionStyle -ne 'RAW') {{ throw 'The disk could not be cleared.' }}\n\
+         Initialize-Disk -Number $n -PartitionStyle MBR\n\
+         $p = New-Partition -DiskNumber $n -Size {size} -IsActive -AssignDriveLetter\n\
+         Format-Volume -Partition $p -FileSystem FAT32 -NewFileSystemLabel {} -Confirm:$false | Out-Null\n\
+         $p = Get-Partition -DiskNumber $n -PartitionNumber $p.PartitionNumber\n\
+         if (-not $p.DriveLetter) {{ throw 'Windows gave the new partition no drive letter.' }}\n\
+         \"RESULT=$($p.DriveLetter)\"\n",
+        quote(label)
+    ))
+}
+
 /// Bring a disk Windows set aside (offline or read-only) back.
 pub fn bring_online(disk: u32) -> String {
     wrap(&format!(
@@ -406,6 +448,13 @@ pub fn image_detach(path: &str, delete: bool) -> String {
 mod tests {
     use super::*;
     use crate::model::{GIB, MIB};
+
+    #[test]
+    fn usb_scripts_quote_what_they_are_given() {
+        let s = usb_prepare(3, 32 * crate::model::GIB + 5, "CCCOMA_X64'");
+        assert!(s.contains("-Size 34359738368") && s.contains("'CCCOMA_X64'''") && s.contains("-IsActive"));
+        assert!(iso_mount(r"D:\it's.iso").contains(r"'D:\it''s.iso'"));
+    }
 
     #[test]
     fn labels_cannot_escape_their_quotes() {

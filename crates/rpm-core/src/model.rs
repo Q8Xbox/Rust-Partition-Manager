@@ -163,6 +163,13 @@ impl Partition {
         self.volume.as_ref().and_then(|v| v.letter)
     }
 
+    /// Not on a 4 KiB boundary: every read and write of the volume then straddles two physical
+    /// sectors, which slows SSDs and 4K-sector drives (partitions made by Windows XP and older
+    /// start at sector 63).
+    pub fn misaligned(&self) -> bool {
+        !self.offset.is_multiple_of(4096)
+    }
+
     pub fn is_windows(&self) -> bool {
         self.volume.as_ref().is_some_and(|v| v.windows)
     }

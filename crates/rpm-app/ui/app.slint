@@ -88,8 +88,10 @@ export global Theme {
     out property <length> fs-subtitle: 20px;
     out property <length> fs-title: compact ? 24px : 28px;
     out property <length> pad: compact ? 20px : 36px;
-    out property <duration> quick: 120ms;
-    out property <duration> settle: 260ms;
+    // no movement: Windows' "Animation effects" is off (and in the screen check)
+    in-out property <bool> still;
+    out property <duration> quick: still ? 0ms : 120ms;
+    out property <duration> settle: still ? 0ms : 260ms;
 }
 
 // ------------------------------------------------------------------ data
@@ -128,8 +130,9 @@ export struct PartRow {
     can-copy: bool,
     can-merge: bool,
     can-image: bool,
+    can-align: bool,
 }
-export struct DiskView { key: string, number: int, glyph: string, title: string, sub: string, size: string, tags: [TagItem], segs: [Seg], rows: [PartRow], raw: bool, staged: bool, note: string, can-convert: bool, convert-text: string, can-clone: bool }
+export struct DiskView { key: string, number: int, glyph: string, title: string, sub: string, size: string, tags: [TagItem], segs: [Seg], rows: [PartRow], raw: bool, staged: bool, note: string, can-convert: bool, convert-text: string, can-clone: bool, can-erase: bool }
 // a lost partition found by the search
 export struct FoundRow { index: int, title: string, sub: string }
 // tone: 0 unknown, 1 healthy, 2 warning, 3 unhealthy
@@ -144,6 +147,8 @@ export struct SpaceRow { index: int, kind: int, name: string, sub: string, size:
 export struct SpaceFile { index: int, name: string, folder: string, size: string }
 // state: 0 unknown, 1 meets it, 2 does not, 3 worth a look
 export struct CheckRow { label: string, value: string, state: int }
+// a scheduled backup; tone: 0 not run yet, 1 last run fine, 3 last run failed
+export struct BackupRow { id: string, title: string, sub: string, last: string, tone: int, running: bool }
 // cells: 0 not read yet, 1 read, 2 bad sectors, 3 reading now
 export struct CellRow { cells: [int] }
 
@@ -170,12 +175,22 @@ component FocusRing inherits Rectangle {
 // Put it before the surface's TouchArea, so clicks still reach that.
 component Focusable inherits Rectangle {
     in property <bool> enabled: true;
+    // part of a dialog (Modal): only those take the focus while one is open
+    in property <bool> modal;
     in property <length> radius: 6px;
     // how far the ring sits outside the surface (negative: inside, for surfaces that clip)
     in property <length> outset: 3px;
     callback activated();
     fs := FocusScope {
-        enabled: root.enabled;
+        enabled: root.enabled && (root.modal || !Modal.open);
+        changed has-focus => {
+            if self.has-focus {
+                Scrolling.focus-x = root.absolute-position.x + root.width / 2;
+                Scrolling.focus-y = root.absolute-position.y;
+                Scrolling.focus-h = root.height;
+                Scrolling.focus-seq += 1;
+            }
+        }
         focus-on-click: false;
         key-pressed(e) => {
             if e.text == " " || e.text == Key.Return { root.activated(); return accept; }
@@ -194,6 +209,17 @@ component Focusable inherits Rectangle {
 
 global Scrolling {
     in-out property <length> inset: 0px;
+    // where the element that just got the keyboard focus is (window coordinates), so the page
+    // that holds it can scroll it into view (see ScrollView)
+    in-out property <length> focus-x;
+    in-out property <length> focus-y;
+    in-out property <length> focus-h;
+    in-out property <int> focus-seq;
+}
+
+// A dialog is open: only its own elements take the keyboard focus, so Tab stays inside it.
+global Modal {
+    in-out property <bool> open: false;
 }
 
 // A fade and a "more below" arrow over a scrolling area (as in Rust Windows Manager).
@@ -242,6 +268,20 @@ component MoreHint inherits Rectangle {
 }
 
 component ScrollView inherits Rectangle {
+    property <int> seq: Scrolling.focus-seq;
+    // the focused element, relative to the visible part of this view
+    property <length> f-top: Scrolling.focus-y - self.absolute-position.y;
+    property <length> f-bottom: self.f-top + Scrolling.focus-h;
+    property <bool> f-inside: Scrolling.focus-x >= self.absolute-position.x && Scrolling.focus-x <= self.absolute-position.x + self.width;
+    property <length> room: sv.visible-height - Scrolling.inset - 16px;
+    changed seq => {
+        if !self.f-inside || Modal.open { return; }
+        if self.f-top < 16px || Scrolling.focus-h > self.room - 16px {
+            sv.content-y = min(0px, sv.content-y + (16px - self.f-top));
+        } else if self.f-bottom > self.room {
+            sv.content-y = max(sv.visible-height - sv.content-height, sv.content-y - (self.f-bottom - self.room));
+        }
+    }
     sv := StdScrollView {
         width: 100%;
         height: 100%;
@@ -262,6 +302,7 @@ component Btn inherits Rectangle {
     in property <string> icon;
     in property <int> kind: 1;
     in property <bool> enabled: true;
+    in property <bool> modal;
     callback clicked();
 
     height: 32px;
@@ -300,7 +341,15 @@ component Btn inherits Rectangle {
         }
     }
     fs := FocusScope {
-        enabled: root.enabled;
+        enabled: root.enabled && (root.modal || !Modal.open);
+        changed has-focus => {
+            if self.has-focus {
+                Scrolling.focus-x = root.absolute-position.x + root.width / 2;
+                Scrolling.focus-y = root.absolute-position.y;
+                Scrolling.focus-h = root.height;
+                Scrolling.focus-seq += 1;
+            }
+        }
         focus-on-click: false;
         key-pressed(e) => {
             if e.text == " " || e.text == Key.Return { root.clicked(); return accept; }
@@ -318,6 +367,7 @@ component Btn inherits Rectangle {
 component Toggle inherits Rectangle {
     in property <bool> on;
     in property <string> label;
+    in property <bool> modal;
     callback toggled();
     width: 40px;
     height: 20px;
@@ -340,7 +390,7 @@ component Toggle inherits Rectangle {
         background: root.on ? Theme.on-accent : Theme.muted;
         animate x, width, height { duration: Theme.quick; easing: ease-out; }
     }
-    Focusable { radius: 10px; activated => { root.toggled(); } }
+    Focusable { modal: root.modal; radius: 10px; activated => { root.toggled(); } }
     ta := TouchArea { mouse-cursor: pointer; clicked => { root.toggled(); } }
 }
 
@@ -397,6 +447,7 @@ component Meter inherits Rectangle {
 component Chip inherits Rectangle {
     in property <string> text;
     in property <bool> selected;
+    in property <bool> modal;
     callback clicked();
     height: 30px;
     min-width: label.preferred-width + 28px;
@@ -418,7 +469,7 @@ component Chip inherits Rectangle {
         horizontal-alignment: center;
         vertical-alignment: center;
     }
-    Focusable { radius: 15px; activated => { root.clicked(); } }
+    Focusable { modal: root.modal; radius: 15px; activated => { root.clicked(); } }
     ta := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
 }
 
@@ -426,6 +477,7 @@ component IconBtn inherits Rectangle {
     in property <string> icon;
     in property <string> label;
     in property <bool> danger;
+    in property <bool> modal;
     callback clicked();
     width: 32px;
     height: 32px;
@@ -435,7 +487,7 @@ component IconBtn inherits Rectangle {
     accessible-label: label;
     accessible-action-default => { clicked(); }
     Icon { text: root.icon; font-size: 14px; color: root.danger && ta.has-hover ? Theme.danger : Theme.muted; }
-    Focusable { radius: 4px; activated => { root.clicked(); } }
+    Focusable { modal: root.modal; radius: 4px; activated => { root.clicked(); } }
     ta := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
 }
 
@@ -443,6 +495,7 @@ component TextBox inherits Rectangle {
     in property <string> placeholder;
     in-out property <string> value <=> input.text;
     in property <bool> ltr-text;
+    in property <bool> modal;
     callback edited(string);
     height: 34px;
     border-radius: 4px;
@@ -471,6 +524,7 @@ component TextBox inherits Rectangle {
         horizontal-alignment: root.ltr-text ? TextHorizontalAlignment.left : Theme.start;
         vertical-alignment: center;
         single-line: true;
+        enabled: root.modal || !Modal.open;
         accessible-label: root.placeholder;
         edited => { root.edited(self.text); }
     }
@@ -501,6 +555,8 @@ component NavRow inherits Rectangle {
     in property <string> icon;
     in property <int> badge;
     in property <bool> dot;
+    // something needs a look (a disk health alert): a red dot
+    in property <bool> alert;
     in property <bool> selected;
     callback select();
     height: 36px;
@@ -513,16 +569,17 @@ component NavRow inherits Rectangle {
     accessible-item-selectable: true;
     accessible-item-selected: selected;
     accessible-label: root.badge > 0 ? label + " (" + root.badge + ")" : label;
+    accessible-description: root.alert ? (L.en ? "Needs a look" : "يحتاج إلى نظرة") : "";
     accessible-action-default => { select(); }
     if Theme.compact: Icon { text: root.icon; }
     // compact: a waiting count or activity shows as a dot on the icon
-    if Theme.compact && (root.badge > 0 || root.dot): Rectangle {
+    if Theme.compact && (root.badge > 0 || root.dot || root.alert): Rectangle {
         x: parent.width / 2 + 6px;
         y: 6px;
         width: 8px;
         height: 8px;
         border-radius: 4px;
-        background: root.badge > 0 ? Theme.staged : Theme.accent;
+        background: root.alert ? Theme.danger : root.badge > 0 ? Theme.staged : Theme.accent;
     }
     if !Theme.compact: HorizontalLayout {
         padding-left: L.en ? 16px : 12px;
@@ -538,9 +595,9 @@ component NavRow inherits Rectangle {
                 t := Text { text: root.badge; color: Theme.on-staged; font-size: 11px; font-weight: 600; }
             }
         }
-        if root.dot: VerticalLayout { layout-order: L.en ? -1 : 0;
+        if root.dot || root.alert: VerticalLayout { layout-order: L.en ? -1 : 0;
             alignment: center;
-            Rectangle { width: 8px; height: 8px; border-radius: 4px; background: Theme.accent; }
+            Rectangle { width: 8px; height: 8px; border-radius: 4px; background: root.alert ? Theme.danger : Theme.accent; }
         }
         Text { layout-order: L.en ? -2 : 0;
             horizontal-stretch: 1;
@@ -777,7 +834,7 @@ component PartRowView inherits Rectangle {
             if root.r.can-check: Btn { layout-order: L.en ? 5 : 0; kind: 2; text: L.en ? "Check and repair" : "فحص وإصلاح"; icon: "\u{E9D5}"; enabled: !root.busy; clicked => { root.action("check"); } }
         }
         // where the partition is: move it, copy it, take the next one into it
-        if root.selected && (root.r.can-move || root.r.can-copy || root.r.can-merge || root.r.can-image): HorizontalLayout {
+        if root.selected && (root.r.can-move || root.r.can-copy || root.r.can-merge || root.r.can-image || root.r.can-align): HorizontalLayout {
             spacing: 6px;
             padding-right: L.en ? 0px : 26px;
             padding-left: L.en ? 26px : 0px;
@@ -786,6 +843,7 @@ component PartRowView inherits Rectangle {
             if root.r.can-merge: Btn { layout-order: L.en ? 7 : 0; kind: 2; text: L.en ? "Merge the next one into it" : "دمج التالي فيه"; icon: "\u{E71B}"; enabled: !root.busy; clicked => { root.action("merge"); } }
             if root.r.can-copy: Btn { layout-order: L.en ? 6 : 0; kind: 2; text: L.en ? "Copy" : "نسخ"; icon: "\u{E8C8}"; enabled: !root.busy; clicked => { root.action("copy"); } }
             if root.r.can-move: Btn { layout-order: L.en ? 5 : 0; kind: 2; text: L.en ? "Move" : "نقل"; icon: "\u{E7C2}"; enabled: !root.busy; clicked => { root.action("move"); } }
+            if root.r.can-align: Btn { layout-order: L.en ? 4 : 0; kind: 2; text: L.en ? "Align" : "محاذاة"; icon: "\u{E8E3}"; enabled: !root.busy; clicked => { root.action("align"); } }
         }
     }
 }
@@ -801,6 +859,7 @@ component DiskActions inherits HorizontalLayout {
     if root.d.can-convert: Btn { layout-order: L.en ? -1 : 0; kind: 2; text: root.d.convert-text; icon: "\u{E8AB}"; enabled: !root.busy; clicked => { root.disk-action("convert-style", root.d.number); } }
     if root.d.can-clone: Btn { layout-order: L.en ? -2 : 0; kind: 2; text: L.en ? "Clone" : "استنساخ"; icon: "\u{E8C8}"; enabled: !root.busy; clicked => { root.disk-action("clone", root.d.number); } }
     if !root.d.raw: Btn { layout-order: L.en ? -3 : 0; kind: 2; text: L.en ? "Save to an image" : "حفظ في صورة"; icon: "\u{E74E}"; enabled: !root.busy; clicked => { root.disk-action("image", root.d.number); } }
+    if root.d.can-erase: Btn { layout-order: L.en ? -4 : 0; kind: 4; text: L.en ? "Erase" : "مسح"; icon: "\u{E75C}"; enabled: !root.busy; clicked => { root.disk-action("erase", root.d.number); } }
 }
 
 component DiskCard inherits Card {
@@ -824,7 +883,6 @@ component DiskCard inherits Card {
                 alignment: center;
                 spacing: 4px;
                 Text { text: root.d.size; font-size: 18px; font-weight: 600; color: Theme.ink; horizontal-alignment: Theme.end; }
-                if !Theme.compact: DiskActions { d: root.d; busy: root.busy; disk-action(a, n) => { root.disk-action(a, n); } }
             }
             Rectangle { layout-order: L.en ? -1 : 0; horizontal-stretch: 1; }
             VerticalLayout { layout-order: L.en ? -2 : 0;
@@ -843,8 +901,8 @@ component DiskCard inherits Card {
                 GlyphTile { glyph: root.d.glyph; }
             }
         }
-        // compact: the disk's actions go under its name
-        if Theme.compact: DiskActions { d: root.d; busy: root.busy; disk-action(a, n) => { root.disk-action(a, n); } }
+        // the disk's actions: a row of their own under its name, so the header never runs wide
+        DiskActions { d: root.d; busy: root.busy; disk-action(a, n) => { root.disk-action(a, n); } }
         if !root.d.raw: DiskMap {
             segs: root.d.segs;
             selected: root.selected;
@@ -1006,7 +1064,7 @@ component OpDialog inherits Rectangle {
                     if root.slider-label != "": Text { text: root.slider-label; color: Theme.ink; font-weight: 500; horizontal-alignment: Theme.start; }
                     HorizontalLayout {
                         spacing: 10px;
-                        TextBox {
+                        TextBox { modal: true;
                             width: 120px;
                             ltr-text: true;
                             value <=> root.size-input;
@@ -1031,7 +1089,7 @@ component OpDialog inherits Rectangle {
                     HorizontalLayout {
                         spacing: 8px;
                         alignment: L.en ? start : end;
-                        for f[i] in root.fs-list: Chip {
+                        for f[i] in root.fs-list: Chip { modal: true;
                             text: f;
                             selected: i == root.fs;
                             clicked => { root.fs = i; root.changed(); }
@@ -1039,13 +1097,32 @@ component OpDialog inherits Rectangle {
                     }
                 }
 
-                if root.mode == 12 || root.mode == 13: VerticalLayout {
+                if root.mode == 12 || root.mode == 13 || root.mode == 16: VerticalLayout {
                     spacing: 6px;
                     Text { text: root.choice-label; color: Theme.ink; font-weight: 500; horizontal-alignment: Theme.start; }
                     ComboBox {
                         model: root.choices;
                         current-index <=> root.choice;
                         selected => { root.changed(); }
+                    }
+                    if root.mode == 16 && root.hint != "": Text { text: root.hint; color: Theme.muted; font-size: Theme.fs-caption; horizontal-alignment: Theme.start; wrap: word-wrap; }
+                }
+
+                // erasing a disk: nothing is added to the plan until this is switched on
+                if root.mode == 16: HorizontalLayout {
+                    spacing: 12px;
+                    VerticalLayout {
+                        alignment: center;
+                        Toggle { modal: true; on: root.full; label: L.en ? "I understand that this cannot be undone" : "أفهم أن هذا لا يمكن التراجع عنه"; toggled => { root.full = !root.full; root.changed(); } }
+                    }
+                    Text { layout-order: L.en ? -1 : 0;
+                        horizontal-stretch: 1;
+                        text: L.en ? "I understand that this cannot be undone" : "أفهم أن هذا لا يمكن التراجع عنه";
+                        color: Theme.ink;
+                        font-weight: 500;
+                        horizontal-alignment: Theme.start;
+                        vertical-alignment: center;
+                        wrap: word-wrap;
                     }
                 }
 
@@ -1057,7 +1134,7 @@ component OpDialog inherits Rectangle {
                         font-weight: 500;
                         horizontal-alignment: Theme.start;
                     }
-                    TextBox {
+                    TextBox { modal: true;
                         value <=> root.label;
                         placeholder: root.mode == 14 ? "" : (L.en ? "For example: Backups" : "مثال: نسخ احتياطية");
                         edited => { root.changed(); }
@@ -1068,7 +1145,7 @@ component OpDialog inherits Rectangle {
                     spacing: 12px;
                     VerticalLayout {
                         alignment: center;
-                        Toggle { on: root.full; label: L.en ? "Erase every sector" : "مسح كل القطاعات"; toggled => { root.full = !root.full; root.changed(); } }
+                        Toggle { modal: true; on: root.full; label: L.en ? "Erase every sector" : "مسح كل القطاعات"; toggled => { root.full = !root.full; root.changed(); } }
                     }
                     VerticalLayout { layout-order: L.en ? -1 : 0;
                         horizontal-stretch: 1;
@@ -1112,8 +1189,8 @@ component OpDialog inherits Rectangle {
                 HorizontalLayout {
                     padding: 24px;
                     spacing: 8px;
-                    Btn { horizontal-stretch: 1; kind: 1; text: L.en ? "Cancel" : "إلغاء"; clicked => { root.close(); } }
-                    Btn { layout-order: L.en ? -1 : 0; horizontal-stretch: 1; kind: root.danger ? 3 : 0; enabled: root.ok; text: root.action; clicked => { root.confirmed(); } }
+                    Btn { modal: true; horizontal-stretch: 1; kind: 1; text: L.en ? "Cancel" : "إلغاء"; clicked => { root.close(); } }
+                    Btn { modal: true; layout-order: L.en ? -1 : 0; horizontal-stretch: 1; kind: root.danger ? 3 : 0; enabled: root.ok; text: root.action; clicked => { root.confirmed(); } }
                 }
             }
         }
@@ -1181,7 +1258,7 @@ component ReviewDialog inherits Rectangle {
                             padding-left: L.en ? 14px : 8px;
                             padding-right: L.en ? 8px : 14px;
                             spacing: 12px;
-                            VerticalLayout { alignment: center; IconBtn { icon: "\u{E711}"; label: L.en ? "Remove from the plan" : "أزل من الخطة"; danger: true; clicked => { root.remove(it.index); } } }
+                            VerticalLayout { alignment: center; IconBtn { modal: true; icon: "\u{E711}"; label: L.en ? "Remove from the plan" : "أزل من الخطة"; danger: true; clicked => { root.remove(it.index); } } }
                             VerticalLayout { layout-order: L.en ? -1 : 0;
                                 horizontal-stretch: 1;
                                 alignment: center;
@@ -1210,10 +1287,10 @@ component ReviewDialog inherits Rectangle {
                 HorizontalLayout {
                     padding: 24px;
                     spacing: 8px;
-                    Btn { kind: 1; text: L.en ? "Close" : "إغلاق"; clicked => { root.close(); } }
+                    Btn { modal: true; kind: 1; text: L.en ? "Close" : "إغلاق"; clicked => { root.close(); } }
                     if !root.elevated: Text { layout-order: L.en ? -1 : 0; horizontal-stretch: 1; text: L.en ? "Windows will ask for administrator permission." : "سيطلب Windows إذن المسؤول."; color: Theme.muted; font-size: Theme.fs-caption; vertical-alignment: center; horizontal-alignment: Theme.end; wrap: word-wrap; }
                     if root.elevated: Rectangle { layout-order: L.en ? -1 : 0; horizontal-stretch: 1; }
-                    Btn { layout-order: L.en ? -2 : 0; kind: root.danger ? 3 : 0; text: L.en ? "Apply changes" : "تطبيق التغييرات"; icon: root.elevated ? "\u{E73E}" : "\u{EA18}"; enabled: root.items.length > 0; clicked => { root.apply(); } }
+                    Btn { modal: true; layout-order: L.en ? -2 : 0; kind: root.danger ? 3 : 0; text: L.en ? "Apply changes" : "تطبيق التغييرات"; icon: root.elevated ? "\u{E73E}" : "\u{EA18}"; enabled: root.items.length > 0; clicked => { root.apply(); } }
                 }
             }
         }
@@ -1222,6 +1299,116 @@ component ReviewDialog inherits Rectangle {
 
 // mode: 0 hidden, 1 staged, 2 busy, 3 done, 4 error
 // The app closed unexpectedly last time: the report it saved, to copy into a GitHub issue.
+// A new scheduled backup: what, where, when, how many to keep.
+component BackupDialog inherits Rectangle {
+    in property <[string]> sources;
+    in-out property <int> source;
+    in-out property <string> folder;
+    in property <[string]> whens;
+    in-out property <int> when;
+    in property <[string]> hours;
+    in-out property <int> hour;
+    in property <[string]> keeps;
+    in-out property <int> keep;
+    in property <string> error;
+    in property <bool> ok;
+    in property <bool> saving;
+    callback changed();
+    callback browse();
+    callback save();
+    callback close();
+
+    background: Theme.scrim;
+    init => { keys.focus(); }
+    TouchArea { clicked => { root.close(); } }
+    keys := FocusScope {
+        key-pressed(e) => {
+            if e.text == Key.Escape { root.close(); return accept; }
+            reject
+        }
+    }
+    Rectangle {
+        width: min(560px, root.width - 64px);
+        height: min(root.height - 80px, inner.preferred-height);
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+        border-radius: 8px;
+        clip: true;
+        background: Theme.layer;
+        border-width: 1px;
+        border-color: Theme.card-stroke;
+        drop-shadow-blur: 48px;
+        drop-shadow-offset-y: 16px;
+        drop-shadow-color: Theme.shadow;
+        accessible-role: groupbox;
+        accessible-label: L.en ? "A new scheduled backup" : "نسخ احتياطي مجدول جديد";
+        TouchArea { }
+        inner := VerticalLayout {
+            VerticalLayout {
+                padding: 24px;
+                spacing: 12px;
+                Text { text: L.en ? "A new scheduled backup" : "نسخ احتياطي مجدول جديد"; font-size: Theme.fs-subtitle; font-weight: 600; color: Theme.ink; horizontal-alignment: Theme.start; wrap: word-wrap; }
+                Text {
+                    text: L.en ? "Each time, a new VHDX image is saved, and the oldest go once there are more than you keep. Windows' Task Scheduler runs it with administrator rights, even when nobody is signed in."
+                               : "في كل مرة تُحفظ صورة VHDX جديدة، وتُحذف الأقدم متى زادت على ما تحتفظ به. يشغّله مجدول مهام Windows بصلاحية المسؤول، ولو لم يسجّل أحد دخوله.";
+                    color: Theme.muted;
+                    horizontal-alignment: Theme.start;
+                    wrap: word-wrap;
+                }
+                VerticalLayout {
+                    spacing: 6px;
+                    Text { text: L.en ? "What to back up" : "ما يُنسخ"; color: Theme.ink; font-weight: 500; horizontal-alignment: Theme.start; }
+                    ComboBox { model: root.sources; current-index <=> root.source; selected => { root.changed(); } }
+                }
+                VerticalLayout {
+                    spacing: 6px;
+                    Text { text: L.en ? "Folder for the images (on another drive)" : "مجلد الصور (على قرص آخر)"; color: Theme.ink; font-weight: 500; horizontal-alignment: Theme.start; }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        TextBox { modal: true; horizontal-stretch: 1; ltr-text: true; value <=> root.folder; placeholder: "E:\\Backups"; edited => { root.changed(); } }
+                        Btn { modal: true; layout-order: L.en ? 0 : -1; kind: 1; text: L.en ? "Browse" : "استعراض"; icon: "\u{E838}"; clicked => { root.browse(); } }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 12px;
+                    VerticalLayout {
+                        horizontal-stretch: 2;
+                        spacing: 6px;
+                        Text { text: L.en ? "How often" : "كم مرة"; color: Theme.ink; font-weight: 500; horizontal-alignment: Theme.start; }
+                        ComboBox { model: root.whens; current-index <=> root.when; selected => { root.changed(); } }
+                    }
+                    VerticalLayout {
+                        layout-order: L.en ? 0 : -1;
+                        horizontal-stretch: 1;
+                        spacing: 6px;
+                        Text { text: L.en ? "At" : "الساعة"; color: Theme.ink; font-weight: 500; horizontal-alignment: Theme.start; }
+                        ComboBox { model: root.hours; current-index <=> root.hour; selected => { root.changed(); } }
+                    }
+                    VerticalLayout {
+                        layout-order: L.en ? 0 : -2;
+                        horizontal-stretch: 1;
+                        spacing: 6px;
+                        Text { text: L.en ? "Keep" : "الاحتفاظ بـ"; color: Theme.ink; font-weight: 500; horizontal-alignment: Theme.start; }
+                        ComboBox { model: root.keeps; current-index <=> root.keep; selected => { root.changed(); } }
+                    }
+                }
+                if root.error != "": Text { text: root.error; color: Theme.danger; horizontal-alignment: Theme.start; wrap: word-wrap; accessible-live-region: AccessibleLiveness.polite; }
+            }
+            Rectangle {
+                height: 80px;
+                background: Theme.canvas;
+                Rectangle { y: 0px; height: 1px; background: Theme.card-stroke; }
+                HorizontalLayout {
+                    padding: 24px;
+                    spacing: 8px;
+                    Btn { modal: true; horizontal-stretch: 1; kind: 1; text: L.en ? "Cancel" : "إلغاء"; clicked => { root.close(); } }
+                    Btn { modal: true; layout-order: L.en ? -1 : 0; horizontal-stretch: 1; kind: 0; enabled: root.ok && !root.saving; text: root.saving ? (L.en ? "Saving…" : "جارٍ الحفظ…") : (L.en ? "Schedule it" : "جدولة"); clicked => { root.save(); } }
+                }
+            }
+        }
+    }
+}
+
 component CrashDialog inherits Rectangle {
     in property <string> report;
     in property <bool> copied;
@@ -1292,10 +1479,10 @@ component CrashDialog inherits Rectangle {
                 padding-top: 16px;
                 spacing: 8px;
                 alignment: L.en ? end : start;
-                if L.en: Btn { kind: 2; text: "Close"; clicked => { root.close(); } }
-                Btn { kind: 1; text: L.en ? "Report on GitHub" : "أبلغ في GitHub"; icon: "\u{E8A7}"; clicked => { root.open-issue(); } }
-                Btn { layout-order: L.en ? 0 : -1; kind: 0; text: root.copied ? (L.en ? "Copied" : "نُسخ") : (L.en ? "Copy the report" : "انسخ التقرير"); icon: root.copied ? "\u{E73E}" : "\u{E8C8}"; clicked => { root.copy(); } }
-                if !L.en: Btn { kind: 2; text: "إغلاق"; clicked => { root.close(); } }
+                if L.en: Btn { modal: true; kind: 2; text: "Close"; clicked => { root.close(); } }
+                Btn { modal: true; kind: 1; text: L.en ? "Report on GitHub" : "أبلغ في GitHub"; icon: "\u{E8A7}"; clicked => { root.open-issue(); } }
+                Btn { modal: true; layout-order: L.en ? 0 : -1; kind: 0; text: root.copied ? (L.en ? "Copied" : "نُسخ") : (L.en ? "Copy the report" : "انسخ التقرير"); icon: root.copied ? "\u{E73E}" : "\u{E8C8}"; clicked => { root.copy(); } }
+                if !L.en: Btn { modal: true; kind: 2; text: "إغلاق"; clicked => { root.close(); } }
             }
         }
     }
@@ -1509,6 +1696,8 @@ export component AppWindow inherits Window {
     in property <[HealthView]> health;
     in property <bool> health-loading;
     in property <string> health-note;
+    // disk health alerts from the check when the window opens, one line each
+    in property <[string]> health-alerts;
 
     // history
     in property <[HistItem]> history;
@@ -1643,6 +1832,41 @@ export component AppWindow inherits Window {
     in property <bool> crash-copied;
     in property <bool> has-crash;
     in-out property <bool> show-crash;
+    // scheduled backups
+    in property <[BackupRow]> backups;
+    in property <string> backup-note;
+    in-out property <bool> show-backup;
+    in property <bool> backup-saving;
+    in property <[string]> bk-sources;
+    in-out property <int> bk-source;
+    in-out property <string> bk-folder;
+    in property <[string]> bk-whens;
+    in-out property <int> bk-when;
+    in property <[string]> bk-hours;
+    in-out property <int> bk-hour;
+    in property <[string]> bk-keeps;
+    in-out property <int> bk-keep;
+    in property <string> bk-error;
+    in property <bool> bk-ok;
+    // a USB drive that installs Windows; state: 0 idle, 1 working, 2 done, 4 failed
+    in property <string> usb-iso;
+    in property <[VolChip]> usb-disks;
+    in property <string> usb-disk;
+    in property <int> usb-state;
+    in property <bool> usb-armed;
+    in property <string> usb-title;
+    in property <string> usb-detail;
+    in property <float> usb-progress;
+    callback usb-pick-iso();
+    callback usb-pick(string);
+    callback usb-start();
+    callback usb-disarm();
+    callback backup-add();
+    callback backup-remove(string);
+    callback backup-run(string);
+    callback backup-changed();
+    callback backup-browse();
+    callback backup-save();
     callback crash-copy();
     callback crash-open-issue();
     callback crash-close();
@@ -1658,7 +1882,9 @@ export component AppWindow inherits Window {
         Palette.color-scheme = dark ? ColorScheme.dark : ColorScheme.light;
     }
 
-    init => { Theme.compact = self.width < 1100px; }
+    property <bool> any-dialog: root.show-crash || root.show-review || root.show-backup || root.dlg-mode != 0;
+    changed any-dialog => { Modal.open = self.any-dialog; }
+    init => { Theme.compact = self.width < 1100px; Modal.open = self.any-dialog; }
     changed width => { Theme.compact = self.width < 1100px; }
 
     HorizontalLayout {
@@ -1702,7 +1928,7 @@ export component AppWindow inherits Window {
                             text: root.page == "disks" ? (L.en ? "Choose a partition or free space on the map. Changes wait in the tray until you apply them." : "اختر قسمًا أو مساحة فارغة من الخريطة. تنتظر التغييرات في الدرج حتى تطبّقها.")
                                 : root.page == "health" ? (L.en ? "What Windows knows about each disk: status, temperature, wear and errors." : "ما يعرفه Windows عن كل قرص: الحالة والحرارة والاهتراء والأخطاء.")
                                 : root.page == "space" ? (L.en ? "Which folders and files take the room on a drive. Only names and sizes are read." : "أي المجلدات والملفات تأخذ المساحة في القرص. تُقرأ الأسماء والأحجام فقط.")
-                                : root.page == "tools" ? (L.en ? "Is this PC ready for Windows 11, and can every sector of a disk be read?" : "هل الجهاز جاهز لـ Windows 11؟ وهل تُقرأ كل قطاعات القرص؟")
+                                : root.page == "tools" ? (L.en ? "Scheduled backups, a USB drive to install Windows, and checks of this PC and its disks." : "نسخ احتياطي مجدول، وقرص USB لتثبيت Windows، وفحوص للجهاز وأقراصه.")
                                 : root.page == "history" ? (L.en ? "Changes applied from this app, newest first." : "التغييرات التي طُبّقت من البرنامج، الأحدث أولًا.")
                                 : (L.en ? "Version, updates and the developer." : "الإصدار والتحديثات والمطوّر.");
                             color: Theme.muted;
@@ -1724,6 +1950,24 @@ export component AppWindow inherits Window {
                         HorizontalLayout {
                             spacing: 12px;
                             for s in root.stats: StatTile { horizontal-stretch: 1; s: s; }
+                        }
+                        if root.health-alerts.length > 0: Card {
+                            accessible-role: groupbox;
+                            accessible-label: L.en ? "Disk health warning" : "تنبيه صحة الأقراص";
+                            HorizontalLayout {
+                                padding: 14px;
+                                spacing: 12px;
+                                VerticalLayout { alignment: center; Btn { kind: 1; text: L.en ? "Disk health" : "صحة الأقراص"; icon: "\u{E95E}"; clicked => { root.select-page("health"); } } }
+                                VerticalLayout {
+                                    layout-order: L.en ? -1 : 0;
+                                    horizontal-stretch: 1;
+                                    spacing: 4px;
+                                    alignment: center;
+                                    Text { text: L.en ? "A disk needs a look. Back up what matters on it." : "أحد الأقراص يحتاج إلى نظرة. انسخ ما يهمّك منه احتياطيًا."; font-weight: 600; color: Theme.ink; wrap: word-wrap; horizontal-alignment: Theme.start; }
+                                    for a in root.health-alerts: Text { text: a; color: Theme.muted; wrap: word-wrap; horizontal-alignment: Theme.start; }
+                                }
+                                VerticalLayout { layout-order: L.en ? -2 : 0; alignment: center; GlyphTile { glyph: "\u{E7BA}"; tone: Theme.danger; wash: Theme.danger-wash; } }
+                            }
                         }
                         if root.loading && root.disks.length == 0: HorizontalLayout {
                             alignment: center;
@@ -1874,6 +2118,103 @@ export component AppWindow inherits Window {
                         padding-bottom: 40px + root.tray-inset;
                         spacing: 10px;
                         alignment: start;
+
+                        SectionHeading { text: L.en ? "Scheduled backups" : "النسخ الاحتياطي المجدول"; }
+                        Card {
+                            VerticalLayout {
+                                padding: 18px;
+                                spacing: 12px;
+                                HorizontalLayout {
+                                    spacing: 14px;
+                                    VerticalLayout { alignment: center; Btn { kind: 0; text: L.en ? "Add a backup" : "أضف نسخًا احتياطيًا"; icon: "\u{E710}"; enabled: !root.backup-saving; clicked => { root.backup-add(); } } }
+                                    VerticalLayout { layout-order: L.en ? -1 : 0;
+                                        horizontal-stretch: 1;
+                                        alignment: center;
+                                        spacing: 2px;
+                                        Text {
+                                            text: root.backups.length == 0 ? (L.en ? "Save a disk or a partition to an image on a schedule" : "احفظ قرصًا أو قسمًا في صورة وفق جدول")
+                                                : (L.en ? root.backups.length + " scheduled" : "المجدول: " + root.backups.length);
+                                            color: Theme.ink;
+                                            font-weight: 600;
+                                            horizontal-alignment: Theme.start;
+                                            wrap: word-wrap;
+                                        }
+                                        Text {
+                                            text: root.backup-note != "" ? root.backup-note
+                                                : (L.en ? "Each run saves a new VHDX image and keeps the newest few. They run as Windows tasks, even when the app is closed."
+                                                        : "يحفظ كل تشغيل صورة VHDX جديدة ويُبقي أحدثها. تعمل كمهام في Windows ولو كان البرنامج مغلقًا.");
+                                            color: Theme.muted;
+                                            font-size: Theme.fs-caption;
+                                            horizontal-alignment: Theme.start;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                    VerticalLayout { layout-order: L.en ? -2 : 0; alignment: center; GlyphTile { glyph: "\u{E777}"; } }
+                                }
+                                for b in root.backups: VerticalLayout {
+                                    spacing: 10px;
+                                    Rectangle { height: 1px; background: Theme.card-stroke; }
+                                    Rectangle {
+                                      accessible-role: list-item;
+                                      accessible-label: b.title;
+                                      accessible-description: b.sub + ". " + b.last;
+                                      HorizontalLayout {
+                                        spacing: 8px;
+                                        VerticalLayout { alignment: center; Btn { kind: 2; text: L.en ? "Remove" : "إزالة"; icon: "\u{E74D}"; enabled: !root.backup-saving; clicked => { root.backup-remove(b.id); } } }
+                                        VerticalLayout { layout-order: L.en ? -1 : 0; alignment: center; Btn { kind: 1; text: b.running ? (L.en ? "Running…" : "يعمل الآن…") : (L.en ? "Run now" : "شغّله الآن"); icon: "\u{E768}"; enabled: !b.running; clicked => { root.backup-run(b.id); } } }
+                                        VerticalLayout { layout-order: L.en ? -2 : 0;
+                                            horizontal-stretch: 1;
+                                            alignment: center;
+                                            spacing: 2px;
+                                            Text { text: b.title; color: Theme.ink; font-weight: 500; horizontal-alignment: Theme.start; overflow: elide; }
+                                            Text { text: b.sub; color: Theme.muted; font-size: Theme.fs-caption; horizontal-alignment: Theme.start; wrap: word-wrap; }
+                                            if b.last != "": Text { text: b.last; color: b.tone == 3 ? Theme.danger : b.tone == 1 ? Theme.success : Theme.muted; font-size: Theme.fs-caption; horizontal-alignment: Theme.start; wrap: word-wrap; }
+                                        }
+                                      }
+                                    }
+                                }
+                            }
+                        }
+
+                        SectionHeading { text: L.en ? "USB drive to install Windows" : "قرص USB لتثبيت Windows"; }
+                        if root.usb-disks.length > 0: ChoiceRow { items: root.usb-disks; selected: root.usb-disk; enabled: root.usb-state != 1; pick(k) => { root.usb-pick(k); } }
+                        Card {
+                            VerticalLayout {
+                                padding: 18px;
+                                spacing: 12px;
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    if root.usb-armed: VerticalLayout { layout-order: L.en ? -2 : -4; alignment: center; Btn { kind: 2; text: L.en ? "Cancel" : "إلغاء"; clicked => { root.usb-disarm(); } } }
+                                    VerticalLayout { layout-order: L.en ? -1 : -5;
+                                        alignment: center;
+                                        Btn {
+                                            kind: root.usb-armed ? 3 : 0;
+                                            text: root.usb-armed ? (L.en ? "Erase it and start" : "امسحه وابدأ") : (L.en ? "Make the USB drive" : "جهّز قرص USB");
+                                            icon: "\u{E88E}";
+                                            enabled: root.usb-state != 1 && root.usb-iso != "" && root.usb-disk != "";
+                                            clicked => { root.usb-start(); }
+                                        }
+                                    }
+                                    VerticalLayout { layout-order: -3; alignment: center; Btn { kind: 1; text: L.en ? "Choose an ISO" : "اختر ملف ISO"; icon: "\u{E8E5}"; enabled: root.usb-state != 1; clicked => { root.usb-pick-iso(); } } }
+                                    VerticalLayout { layout-order: L.en ? -4 : -2;
+                                        horizontal-stretch: 1;
+                                        alignment: center;
+                                        spacing: 2px;
+                                        Text { text: root.usb-title; color: root.usb-state == 4 || root.usb-armed ? Theme.danger : Theme.ink; font-weight: 600; horizontal-alignment: Theme.start; wrap: word-wrap; }
+                                        Text { text: root.usb-detail; color: Theme.muted; font-size: Theme.fs-caption; horizontal-alignment: Theme.start; wrap: word-wrap; accessible-live-region: AccessibleLiveness.polite; }
+                                    }
+                                    VerticalLayout { layout-order: L.en ? -5 : -1;
+                                        alignment: center;
+                                        GlyphTile {
+                                            glyph: "\u{E88E}";
+                                            tone: root.usb-state == 4 ? Theme.danger : root.usb-state == 2 ? Theme.success : Theme.accent;
+                                            wash: root.usb-state == 4 ? Theme.danger-wash : root.usb-state == 2 ? Theme.success-wash : Theme.accent-wash;
+                                        }
+                                    }
+                                }
+                                if root.usb-state == 1: Meter { value: root.usb-progress; }
+                            }
+                        }
 
                         SectionHeading { text: L.en ? "Ready for Windows 11?" : "هل الجهاز جاهز لـ Windows 11؟"; }
                         Card {
@@ -2367,6 +2708,7 @@ export component AppWindow inherits Window {
             NavRow {
                 label: L.en ? "Disk health" : "صحة الأقراص";
                 icon: "\u{E95E}";
+                alert: root.health-alerts.length > 0;
                 selected: root.page == "health";
                 select => { root.select-page("health"); }
             }
@@ -2424,6 +2766,24 @@ export component AppWindow inherits Window {
         }
     }
 
+    if root.show-backup: BackupDialog {
+        sources: root.bk-sources;
+        source <=> root.bk-source;
+        folder <=> root.bk-folder;
+        whens: root.bk-whens;
+        when <=> root.bk-when;
+        hours: root.bk-hours;
+        hour <=> root.bk-hour;
+        keeps: root.bk-keeps;
+        keep <=> root.bk-keep;
+        error: root.bk-error;
+        ok: root.bk-ok;
+        saving: root.backup-saving;
+        changed => { root.backup-changed(); }
+        browse => { root.backup-browse(); }
+        save => { root.backup-save(); }
+        close => { if !root.backup-saving { root.show-backup = false; } }
+    }
     if root.show-crash: CrashDialog {
         x: 0px;
         y: 0px;

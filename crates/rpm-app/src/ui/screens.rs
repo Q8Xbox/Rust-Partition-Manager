@@ -49,8 +49,19 @@ const LOOKS: &[Look] = &[
 ];
 
 /// The screens drawn in every look; the scaled looks draw the first few only.
-const ALL: &[&str] = &["disks", "actions", "review", "resize", "history", "about", "crash"];
-const SCALED: &[&str] = &["disks", "actions", "review", "resize", "about", "crash"];
+/// "keys": Tab pressed until the focus is past the first screenful (the page must follow it);
+/// "dialog-keys": Tab pressed many times in the review (the focus must stay in the dialog).
+const ALL: &[&str] = &["disks", "alerts", "actions", "review", "resize", "align", "erase", "tools", "history", "about", "crash", "keys", "dialog-keys"];
+const SCALED: &[&str] = &["disks", "alerts", "actions", "review", "resize", "about", "crash", "keys"];
+
+/// Press and release a key in the window.
+fn press(window: &MinimalSoftwareWindow, key: slint::platform::Key, times: usize) {
+    for _ in 0..times {
+        window.dispatch_event(WindowEvent::KeyPressed { text: key.into() });
+        window.dispatch_event(WindowEvent::KeyReleased { text: key.into() });
+        slint::platform::update_timers_and_animations();
+    }
+}
 
 fn part(number: u32, offset: u64, size: u64, kind: Kind, volume: Option<Volume>) -> Partition {
     let type_code = match kind {
@@ -128,9 +139,10 @@ fn sample_disks() -> Vec<Disk> {
             removable: true,
             size: usb,
             style: Style::Mbr,
-            usable_start: MIB,
+            // made long ago: it starts at sector 63, off the 4 KB grid, with room after it
+            usable_start: 63 * 512,
             usable_end: usb,
-            partitions: vec![part(1, MIB, usb - MIB, Kind::Basic, vol(Some('E'), "USB", "exFAT", usb - MIB, 9 * GIB, false))],
+            partitions: vec![part(1, 63 * 512, 32 * GIB, Kind::Basic, vol(Some('E'), "USB", "FAT32", 32 * GIB, 9 * GIB, false))],
         },
     ]
 }
@@ -181,6 +193,16 @@ fn stage(ui: &AppWindow, screen: &str, english: bool) {
         m.result = None;
         m.history.clear();
         m.moves.clear();
+        m.health_alerts.clear();
+        // nothing of this PC's: no scheduled backups, no USB drive chosen
+        m.backups.clear();
+        m.backup_runs.clear();
+        m.backup_note.clear();
+        m.usb_iso = None;
+        m.usb_disk = None;
+        m.usb_armed = false;
+        m.usb = None;
+        m.surface_disk = None;
         m.updates.phase = Phase::Current;
         m.updates.settings.last_check = update::now() - 3600;
         m.resimulate();
@@ -191,7 +213,7 @@ fn stage(ui: &AppWindow, screen: &str, english: bool) {
     match screen {
         // the data drive, with its actions open (the page scrolls to it below)
         "actions" => with(|m| m.selected = data_key.clone()),
-        "review" => with(|m| {
+        "review" | "dialog-keys" => with(|m| {
             m.plan.push(Op::SetLabel { at: Target { disk: 1, offset: 17 * MIB, size: 1200 * GIB }, label: if english { "Archive".into() } else { "الأرشيف".into() } });
             m.plan.push(Op::Create { disk: 1, offset: 17 * MIB + 1200 * GIB, size: 400 * GIB, fs: Fs::Ntfs, label: "Backup".into(), letter: Some('F') });
             m.resimulate();
@@ -205,13 +227,61 @@ fn stage(ui: &AppWindow, screen: &str, english: bool) {
             m.history.push(apply::Session { at: update::now(), entries, log: String::new(), tables: vec!["table-20261218-120000-1-disk1.json".into()] });
         }),
         "about" => with(|m| m.page = "about".into()),
+        "tools" => with(|m| {
+            m.page = "tools".into();
+            m.win11_loading = false;
+            m.win11 = Some(rpm_win::win11::Win11 {
+                uefi: Some(true),
+                secure_boot: Some(true),
+                tpm: Some(2),
+                ram: 16 * GIB,
+                cores: 8,
+                mhz: Some(3600),
+                cpu: "Sample 8-core CPU".into(),
+                instructions: true,
+                cpu_supported: Some(true),
+                os: "Windows 11 Pro 25H2".into(),
+                build: 26300,
+            });
+            let job = crate::backup::Job {
+                id: "job-1".into(),
+                model: "Sample SATA SSD".into(),
+                serial: String::new(),
+                size: 2 * TIB,
+                part: Some((17 * MIB, 1200 * GIB)),
+                what: lf!("القرص 1 · {}", "Disk 1 · {}", text::ltr("D:")),
+                folder: r"E:\Backups".into(),
+                name: "Disk 1 D".into(),
+                every: crate::backup::Every::Week { day: 0 },
+                hour: 12,
+                keep: 3,
+            };
+            m.backup_runs.insert(
+                job.id.clone(),
+                crate::backup::Run { at: update::now() - 86400 - 600, running: false, ok: true, message: String::new(), file: r"E:\Backups\Disk 1 D 2026-12-13 1200.vhdx".into() },
+            );
+            m.backups.push(job);
+            m.usb_iso = Some(r"D:\ISO\Win11_25H2_English_x64.iso".into());
+            m.usb_disk = Some(2);
+        }),
+        "alerts" => with(|m| {
+            use crate::alerts::{Alert, Kind};
+            let name = "SATA HDD 2TB".to_string();
+            m.health_alerts = vec![
+                Alert { disk: Some(1), name: name.clone(), kind: Kind::Hot { now: 72, limit: 70 } },
+                Alert { disk: Some(1), name, kind: Kind::Errors { read: 4, write: 0, since: update::now() - 7 * 86400 - 600 } },
+            ];
+        }),
         _ => {}
     }
     render(ui);
     pin(ui);
     match screen {
-        "review" => ui.set_show_review(true),
+        "review" | "dialog-keys" => ui.set_show_review(true),
+        "keys" => {}
         "resize" => open_dialog(ui, "resize", &data_key),
+        "align" => open_dialog(ui, "align", &part_key(2, 63 * 512)),
+        "erase" => open_erase(ui, 1),
         "crash" => {
             ui.set_crash_report(
                 "Rust Partition Manager 1.0.0\nWindows 25H2, build 26300.1000\nPart: window\nTime: 2026-12-18 14:00:00.000 (after 42 s)\nThread: main\nPanic: sample\nAt: crates\\rpm-app\\src\\ui.rs:1:1\n".into(),
@@ -234,6 +304,7 @@ fn draw_all(dir: &Path) -> Vec<String> {
     theme.set_accent_light(slint::Color::from_rgb_u8(0x00, 0x5f, 0xb8));
     theme.set_accent_dark(slint::Color::from_rgb_u8(0x60, 0xcd, 0xff));
     ui.show().expect("the window shows");
+    window.dispatch_event(WindowEvent::WindowActiveChanged(false));
     std::fs::create_dir_all(dir).unwrap();
     let mut names = Vec::new();
     for look in LOOKS {
@@ -241,6 +312,8 @@ fn draw_all(dir: &Path) -> Vec<String> {
         ui.global::<L>().set_en(look.en);
         ui.invoke_set_dark(look.dark);
         set_high_contrast(&ui, look.hc.then_some(AQUATIC));
+        // drawn as it ends, whatever the time between steps
+        theme.set_still(true);
         window.dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor: look.scale });
         let (pw, ph) = ((look.w * look.scale).round() as u32, (look.h * look.scale).round() as u32);
         ui.window().set_size(PhysicalSize::new(pw, ph));
@@ -254,6 +327,13 @@ fn draw_all(dir: &Path) -> Vec<String> {
                 window.dispatch_event(WindowEvent::PointerExited);
                 settle();
             }
+            // the keyboard screens are the only ones drawn with the window active, so no other
+            // screen shows a focus ring
+            if screen.ends_with("keys") {
+                window.dispatch_event(WindowEvent::WindowActiveChanged(true));
+                press(&window, slint::platform::Key::Tab, if *screen == "keys" { 24 } else { 13 });
+                settle();
+            }
             window.request_redraw();
             let mut buf = vec![PremultipliedRgbaColor::default(); (pw * ph) as usize];
             window.draw_if_needed(|r| {
@@ -263,7 +343,15 @@ fn draw_all(dir: &Path) -> Vec<String> {
             let name = format!("{}-{}.png", look.name, screen);
             write_png(&dir.join(&name), pw, ph, &rgb);
             names.push(name);
-            if *screen == "actions" {
+            if screen.ends_with("keys") {
+                window.dispatch_event(WindowEvent::WindowActiveChanged(false));
+                // another page and back: the disks page starts again from the top, without focus
+                with(|m| m.page = "about".into());
+                ui.set_show_review(false);
+                render(&ui);
+                settle();
+            }
+            if *screen == "actions" || *screen == "keys" {
                 window.dispatch_event(WindowEvent::PointerScrolled { position: middle, delta_x: 0.0, delta_y: 10_000.0 });
                 settle();
             }

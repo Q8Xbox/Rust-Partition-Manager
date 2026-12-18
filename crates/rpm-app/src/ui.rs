@@ -56,6 +56,8 @@ enum DlgKind {
     RestoreImage { path: String, size: u64, dsts: Vec<u32> },
     Merge { keep: Target, gone: Target },
     Recover { disk: u32, found: rpm_win::recover::Found },
+    /// Erase a whole disk (`size`: its size, which must still match).
+    Erase { disk: u32, size: u64 },
 }
 
 // dialog modes (see OpDialog in app.slint)
@@ -74,6 +76,10 @@ const DLG_COPY: i32 = 12;
 const DLG_CLONE: i32 = 13;
 const DLG_MERGE: i32 = 14;
 const DLG_RECOVER: i32 = 15;
+const DLG_ERASE: i32 = 16;
+
+/// Something a scheduled backup can save: (what, disk, partition offset and size or the whole disk).
+type BackupSource = (String, u32, Option<(u64, u64)>);
 
 struct Dialog {
     kind: DlgKind,
@@ -97,6 +103,25 @@ struct Model {
     result: Option<(i32, String, String)>,
     health: Option<Result<Vec<Health>, String>>,
     health_loading: bool,
+    /// What the health readings warn about, and the previous readings they were compared with
+    /// (loaded once, so reading again in the same session keeps comparing with that).
+    health_alerts: Vec<crate::alerts::Alert>,
+    health_base: Option<crate::alerts::Saved>,
+    // scheduled backups (read from the protected folder; see backup.rs)
+    backups: Vec<crate::backup::Job>,
+    backup_runs: std::collections::BTreeMap<String, crate::backup::Run>,
+    /// What the new-backup dialog offers.
+    backup_sources: Vec<BackupSource>,
+    backup_note: String,
+    backup_saving: bool,
+    backup_ticks: u32,
+    // a USB drive that installs Windows
+    usb_iso: Option<std::path::PathBuf>,
+    usb_disk: Option<u32>,
+    usb_armed: bool,
+    usb_job: Option<crate::usb::Job>,
+    usb: Option<crate::usb::Report>,
+    usb_done: bool,
     history: Vec<apply::Session>,
     /// Moves that stopped part-way (their journals), read with the disks.
     moves: Vec<rpm_win::raw::MoveJournal>,
@@ -350,6 +375,9 @@ fn render_disks(ui: &AppWindow, m: &Model) {
                     if p.hidden {
                         tags.push(tag(l!("مخفي", "Hidden"), 0));
                     }
+                    if p.misaligned() {
+                        tags.push(tag(l!("غير محاذٍ", "Not aligned"), 3));
+                    }
                     let fs = p.volume.as_ref().map(|v| v.fs.clone()).filter(|f| !f.is_empty());
                     let mut detail = vec![];
                     if let Some(f) = &fs {
@@ -389,6 +417,7 @@ fn render_disks(ui: &AppWindow, m: &Model) {
                         can_copy: r.copy.is_none() && m.view.iter().any(|e| layout::slots(e).iter().any(|s| matches!(*s, Slot::Free { size, .. } if size >= p.size))),
                         can_merge: r.merge.is_none(),
                         can_image: r.copy.is_none(),
+                        can_align: p.misaligned() && ops::align_move(&m.view, &m.elsewhere, d.number, p.offset).is_some(),
                     });
                 }
                 Slot::Free { offset, size: sz } => {
@@ -439,6 +468,7 @@ fn render_disks(ui: &AppWindow, m: &Model) {
                         can_copy: false,
                         can_merge: false,
                         can_image: false,
+                        can_align: false,
                     });
                 }
             }
@@ -498,6 +528,7 @@ fn render_disks(ui: &AppWindow, m: &Model) {
             can_convert,
             convert_text: lf!("تحويل إلى {}", "Convert to {}", text::style_name(other)).into(),
             can_clone: !clone_targets(m, d.number).is_empty(),
+            can_erase: ops::erasable(&m.view, d.number).is_ok(),
         });
     }
     ui.set_disks(model(views));
@@ -584,11 +615,20 @@ fn render_health(ui: &AppWindow, m: &Model) {
                     },
                     InfoLine { label: l!("البرنامج الثابت", "Firmware").into(), value: (if h.firmware.is_empty() { na() } else { ltr(&h.firmware) }).into() },
                 ];
-                let card_note = match tone {
+                let mut card_note = match tone {
                     3 => l!("انسخ بياناتك احتياطيًا الآن، واستبدل القرص في أقرب وقت.", "Back up your data now, and replace the disk soon.").to_string(),
                     2 => l!("يتوقع Windows مشكلة قريبة في هذا القرص. انسخ بياناتك احتياطيًا.", "Windows expects a problem with this disk soon. Back up your data.").to_string(),
                     _ => String::new(),
                 };
+                // limits passed and new errors, beyond Windows' own status
+                let mut tone = tone;
+                for a in m.health_alerts.iter().filter(|a| a.disk == h.disk && a.name == h.name.trim() && !matches!(a.kind, crate::alerts::Kind::Status(_))) {
+                    if !card_note.is_empty() {
+                        card_note.push(' ');
+                    }
+                    card_note.push_str(&alert_detail(&a.kind));
+                    tone = tone.max(2);
+                }
                 views.push(HealthView {
                     glyph: if tone == 1 { "\u{E73E}".into() } else if tone == 0 { "\u{E9CE}".into() } else { "\u{E7BA}".into() },
                     title: title.into(),
@@ -612,6 +652,38 @@ fn render_health(ui: &AppWindow, m: &Model) {
     }
     ui.set_health(model(views));
     ui.set_health_note(note.into());
+    ui.set_health_alerts(model(alert_lines(m)));
+}
+
+/// What one health alert says, without naming the disk.
+fn alert_detail(k: &crate::alerts::Kind) -> String {
+    use crate::alerts::Kind;
+    match k {
+        Kind::Status(s) => {
+            let (_, word) = health_status(s);
+            lf!("يصفه Windows بأنه «{}».", "Windows reports it as {}.", word)
+        }
+        Kind::Hot { now, limit } => lf!("حرارته {} °م، وحدّها {} °م.", "It is at {} °C; its limit is {} °C.", now, limit),
+        Kind::Worn(w) => lf!("استُهلك {}٪ من عمره المقدّر.", "{}% of its rated life is used.", w),
+        Kind::Errors { read, write, since } => {
+            lf!("أخطاء جديدة منذ آخر فحص ({}): قراءة {}، كتابة {}.", "New errors since the last check ({}): {} read, {} write.", text::ago(*since), read, write)
+        }
+    }
+}
+
+/// One line per alert for the Disks page: the disk, then what is wrong.
+fn alert_lines(m: &Model) -> Vec<slint::SharedString> {
+    m.health_alerts
+        .iter()
+        .map(|a| {
+            let who = match a.disk {
+                Some(n) if !a.name.is_empty() => lf!("القرص {} ({})", "Disk {} ({})", n, fsi(&a.name)),
+                Some(n) => lf!("القرص {}", "Disk {}", n),
+                None => fsi(&a.name),
+            };
+            format!("{who}: {}", alert_detail(&a.kind)).into()
+        })
+        .collect()
 }
 
 fn render_history(ui: &AppWindow, m: &Model) {
@@ -691,6 +763,16 @@ fn render_tray(ui: &AppWindow, m: &Model) {
     let (mode, t, d) = if m.busy {
         let caution = l!("لا تفصل الأقراص ولا تُطفئ الجهاز حتى ينتهي.", "Don't unplug disks or turn off the PC until it finishes.").to_string();
         let detail = match m.step {
+            Some(s) if s.total > 0 && s.verifying => lf!(
+                "العملية {} من {}: التحقق من النسخة {}٪ ({} من {}). {}",
+                "Operation {} of {}: checking the copy, {}% ({} of {}). {}",
+                s.op + 1,
+                m.plan.len(),
+                s.done.min(s.total) * 100 / s.total,
+                size(s.done.min(s.total)),
+                size(s.total),
+                caution
+            ),
             Some(s) if s.total > 0 => lf!(
                 "العملية {} من {}: {}٪ ({} من {}). {}",
                 "Operation {} of {}: {}% ({} of {}). {}",
@@ -754,6 +836,237 @@ fn render(ui: &AppWindow) {
         render_win11(ui, m);
         render_surface(ui, m);
         render_recover(ui, m);
+        render_backups(ui, m);
+        render_usb(ui, m);
+    });
+}
+
+// ------------------------------------------------------------------ USB installer
+
+fn render_usb(ui: &AppWindow, m: &Model) {
+    let targets = crate::usb::targets(&m.disks);
+    let chips: Vec<VolChip> = targets
+        .iter()
+        .map(|d| VolChip { key: d.number.to_string().into(), label: lf!("القرص {}", "Disk {}", d.number).into(), sub: format!("{} · {}", fsi(&d.model), size(d.size)).into() })
+        .collect();
+    let disk = m.usb_disk.and_then(|n| targets.iter().find(|d| d.number == n)).copied();
+    ui.set_usb_disks(model(chips));
+    ui.set_usb_disk(disk.map(|d| d.number.to_string()).unwrap_or_default().into());
+    ui.set_usb_iso(m.usb_iso.as_ref().map(|p| p.display().to_string()).unwrap_or_default().into());
+    ui.set_usb_armed(m.usb_armed && m.usb_job.is_none());
+    let r = m.usb.as_ref();
+    let state = match (r, m.usb_job.is_some()) {
+        (_, true) => 1,
+        (Some(r), false) if r.error.is_some() => 4,
+        (Some(r), false) if r.finished => 2,
+        _ => 0,
+    };
+    ui.set_usb_state(state);
+    let iso_name = m.usb_iso.as_ref().and_then(|p| p.file_name()).map(|n| ltr(&n.to_string_lossy())).unwrap_or_default();
+    let (title, detail, progress) = match (state, r) {
+        (1, Some(r)) => {
+            let frac = if r.total == 0 { 0.0 } else { r.done as f32 / r.total as f32 };
+            let detail = match r.phase {
+                0 => l!("تجهيز القرص…", "Getting the drive ready…").to_string(),
+                1 => lf!("نسخ الملفات: {} من {}", "Copying files: {} of {}", size(r.done.min(r.total)), size(r.total)),
+                2 => l!("تقسيم install.wim إلى أجزاء يسعها FAT32 (بضع دقائق)…", "Splitting install.wim into parts FAT32 can hold (a few minutes)…").to_string(),
+                _ => l!("كتابة شيفرة الإقلاع…", "Writing the boot code…").to_string(),
+            };
+            (lf!("جارٍ تجهيز قرص USB من {}", "Making the USB drive from {}", iso_name), detail, if r.phase == 1 { frac } else if r.phase >= 2 { 1.0 } else { 0.0 })
+        }
+        (1, None) => (l!("ينتظر إذن المسؤول…", "Waiting for administrator permission…").to_string(), String::new(), 0.0),
+        (2, Some(r)) => (
+            l!("قرص USB جاهز", "The USB drive is ready").to_string(),
+            if r.note == "uefi-only" {
+                l!(
+                    "يُقلع منه أي جهاز بنظام UEFI (معظم أجهزة ما بعد 2012). تعذّرت كتابة شيفرة إقلاع BIOS القديم.",
+                    "UEFI PCs (most made since 2012) start from it. The boot code for older BIOS PCs couldn't be written."
+                )
+                .to_string()
+            } else {
+                l!("ابدأ الجهاز منه لتثبيت Windows. يعمل على أجهزة UEFI وBIOS القديمة.", "Start a PC from it to install Windows. It works on UEFI and older BIOS PCs.").to_string()
+            },
+            1.0,
+        ),
+        (4, Some(r)) => (l!("لم يكتمل قرص USB", "The USB drive wasn't finished").to_string(), fsi(r.error.as_deref().unwrap_or_default()), 0.0),
+        _ if m.usb_armed && disk.is_some() => {
+            let d = disk.unwrap();
+            let letters: Vec<String> = d.partitions.iter().filter_map(|p| p.letter()).map(|c| format!("{c}:")).collect();
+            let mut detail = l!("لا رجعة في هذا. اضغط «امسحه وابدأ» للمتابعة.", "This can't be undone. Click “Erase it and start” to go on.").to_string();
+            if !letters.is_empty() {
+                detail = lf!("ومنها {}. ", "That includes {}. ", ltr(&letters.join(" "))) + &detail;
+            }
+            (lf!("سيُمسح كل ما على القرص {} ({})", "Everything on disk {} ({}) will be erased", d.number, size(d.size)), detail, 0.0)
+        }
+        _ if targets.is_empty() => (
+            l!("صِل قرص USB بسعة 8 غيغابايت أو أكثر", "Connect a USB drive of 8 GB or more").to_string(),
+            l!("يظهر هنا حين تصله، ثم اختر ملف ISO لـ Windows 10 أو 11.", "It shows here once connected; then choose a Windows 10 or 11 ISO file.").to_string(),
+            0.0,
+        ),
+        _ if m.usb_iso.is_none() => (
+            l!("اختر ملف ISO لـ Windows", "Choose a Windows ISO file").to_string(),
+            l!("تنزّله من موقع Microsoft (Windows 11 أو 10). يُمسح كل ما على قرص USB.", "Download it from Microsoft (Windows 11 or 10). Everything on the USB drive is erased.").to_string(),
+            0.0,
+        ),
+        _ => (
+            iso_name.clone(),
+            l!(
+                "يُمسح قرص USB المختار ويُكتب عليه مثبّت Windows: قسم FAT32 يعمل على أجهزة UEFI وBIOS.",
+                "The chosen USB drive is erased and gets the Windows installer: a FAT32 partition that works on UEFI and BIOS PCs."
+            )
+            .to_string(),
+            0.0,
+        ),
+    };
+    ui.set_usb_title(title.into());
+    ui.set_usb_detail(detail.into());
+    ui.set_usb_progress(progress);
+}
+
+// ------------------------------------------------------------------ scheduled backups
+
+fn render_backups(ui: &AppWindow, m: &Model) {
+    let rows: Vec<BackupRow> = m
+        .backups
+        .iter()
+        .map(|j| {
+            let when = match j.every {
+                crate::backup::Every::Day => lf!("كل يوم الساعة {:02}:00", "Every day at {:02}:00", j.hour),
+                crate::backup::Every::Week { day } => lf!("كل {} الساعة {:02}:00", "Every {} at {:02}:00", weekday(day), j.hour),
+            };
+            let sub = format!("{when} · {} · {}", lf!("يُبقي {}", "keeps {}", j.keep), ltr(&j.folder));
+            let (last, tone, running) = match m.backup_runs.get(&j.id) {
+                None => (l!("لم يعمل بعد.", "Not run yet.").to_string(), 0, false),
+                Some(r) if r.running => (lf!("يعمل منذ {}.", "Running since {}.", text::ago(r.at)), 0, true),
+                Some(r) if r.ok => (lf!("آخر نسخة: {}، {}.", "Last backup: {}, {}.", text::ago(r.at), ltr(text::file_name(&r.file))), 1, false),
+                Some(r) => (lf!("فشل آخر تشغيل ({}): {}", "The last run failed ({}): {}", text::ago(r.at), fsi(&r.message)), 3, false),
+            };
+            BackupRow { id: j.id.clone().into(), title: fsi(&j.what).into(), sub: sub.into(), last: last.into(), tone, running }
+        })
+        .collect();
+    ui.set_backups(model(rows));
+    ui.set_backup_note(m.backup_note.clone().into());
+    ui.set_backup_saving(m.backup_saving);
+}
+
+fn weekday(day: u8) -> &'static str {
+    let en = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+    let ar = ["أحد", "اثنين", "ثلاثاء", "أربعاء", "خميس", "جمعة", "سبت"];
+    if crate::lang::en() { en[day as usize % 7] } else { ar[day as usize % 7] }
+}
+
+/// Read the jobs and their last runs again (the tasks write the runs).
+fn reload_backups(m: &mut Model) -> bool {
+    let store = crate::backup::store();
+    let (jobs, runs) = (crate::backup::load_jobs(&store), crate::backup::load_runs(&store));
+    let changed = jobs != m.backups || runs != m.backup_runs;
+    m.backups = jobs;
+    m.backup_runs = runs;
+    changed
+}
+
+fn open_backup(ui: &AppWindow) {
+    let sources = with(|m| {
+        let mut out = Vec::new();
+        for d in m.disks.iter().filter(|d| d.style != Style::Raw && !d.dynamic() && !d.partitions.is_empty()) {
+            out.push((lf!("القرص {} كله · {}", "All of disk {} · {}", d.number, d.model.trim()), d.number, None));
+            for p in d.partitions.iter().filter(|p| ops::rights(d, p).copy.is_none() && p.volume.as_ref().is_some_and(|v| v.fs_kind().is_some())) {
+                out.push((lf!("القرص {} · {}", "Disk {} · {}", d.number, text::part_name(p)), d.number, Some((p.offset, p.size))));
+            }
+        }
+        m.backup_sources = out.clone();
+        out
+    });
+    ui.set_bk_sources(model(sources.iter().map(|s| SharedString::from(s.0.clone())).collect()));
+    ui.set_bk_source(0);
+    ui.set_bk_folder(SharedString::new());
+    let mut whens = vec![SharedString::from(l!("كل يوم", "Every day"))];
+    whens.extend((0..7).map(|d| SharedString::from(lf!("كل {}", "Every {}", weekday(d)))));
+    ui.set_bk_whens(model(whens));
+    ui.set_bk_when(1);
+    ui.set_bk_hours(model((0..24).map(|h| SharedString::from(format!("{h:02}:00"))).collect()));
+    ui.set_bk_hour(12);
+    ui.set_bk_keeps(model(crate::backup::KEEP_CHOICES.iter().map(|k| SharedString::from(lf!("{} صور", "{} images", k))).collect()));
+    ui.set_bk_keep(1);
+    check_backup(ui);
+    ui.set_show_backup(true);
+}
+
+/// The job the dialog describes, and what is wrong with it.
+fn backup_job(ui: &AppWindow) -> Result<crate::backup::Job, String> {
+    with(|m| {
+        let (what, disk, part) = m.backup_sources.get(ui.get_bk_source().max(0) as usize).cloned().ok_or_else(|| l!("لا شيء يُنسخ.", "There is nothing to back up.").to_string())?;
+        let d = m.disks.iter().find(|d| d.number == disk).ok_or_else(|| l!("القرص غير موجود.", "The disk is gone.").to_string())?;
+        let folder = ui.get_bk_folder().trim().trim_end_matches('\\').to_string();
+        if folder.is_empty() {
+            return Err(String::new());
+        }
+        let when = ui.get_bk_when().max(0) as u8;
+        let job = crate::backup::Job {
+            id: crate::backup::new_id(),
+            model: d.model.clone(),
+            serial: d.serial.clone(),
+            size: d.size,
+            part,
+            what: what.clone(),
+            folder: folder.clone(),
+            name: crate::backup::file_prefix(&what),
+            every: if when == 0 { crate::backup::Every::Day } else { crate::backup::Every::Week { day: when - 1 } },
+            hour: ui.get_bk_hour().clamp(0, 23) as u8,
+            keep: crate::backup::KEEP_CHOICES.get(ui.get_bk_keep().max(0) as usize).copied().unwrap_or(3),
+        };
+        if crate::backup::check(&job).is_err() {
+            return Err(l!("اكتب مسارًا كاملًا لمجلد، مثل E:\\Backups.", "Type a full folder path, such as E:\\Backups.").into());
+        }
+        if !std::path::Path::new(&format!("{folder}\\")).is_dir() {
+            return Err(l!("هذا المجلد غير موجود.", "That folder doesn't exist.").into());
+        }
+        // the same checks an image saved by hand gets: not on what it copies, and room for it
+        let op = crate::backup::op(&job, &m.disks, "2026-01-01 0000")?;
+        ops::simulate(&m.disks, &m.elsewhere, &[op]).map_err(|(_, e)| text::op_error(&e))?;
+        Ok(job)
+    })
+}
+
+fn check_backup(ui: &AppWindow) {
+    match backup_job(ui) {
+        Ok(_) => {
+            ui.set_bk_ok(true);
+            ui.set_bk_error(SharedString::new());
+        }
+        Err(e) => {
+            ui.set_bk_ok(false);
+            ui.set_bk_error(e.into());
+        }
+    }
+}
+
+/// Save the jobs through the elevated helper, then read them back.
+fn save_backups(ui: &AppWindow, jobs: Vec<crate::backup::Job>, close_dialog: bool) {
+    with(|m| {
+        m.backup_saving = true;
+        m.backup_note.clear();
+    });
+    render(ui);
+    let weak = ui.as_weak();
+    std::thread::spawn(move || {
+        let r = crate::backup::save(&jobs);
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            with(|m| {
+                m.backup_saving = false;
+                reload_backups(m);
+                if let Err(e) = &r {
+                    m.backup_note = lf!("لم تُحفظ الجدولة: {}", "The schedule wasn't saved: {}", fsi(e));
+                }
+            });
+            if close_dialog && r.is_ok() {
+                ui.set_show_backup(false);
+            } else if let Err(e) = r {
+                ui.set_bk_error(e.into());
+            }
+            render(&ui);
+        });
     });
 }
 
@@ -800,6 +1113,13 @@ fn load_health(ui: &AppWindow) {
         let h = rpm_win::storage::health();
         let _ = slint::invoke_from_event_loop(move || {
             with(|m| {
+                if let Ok(list) = &h {
+                    let data = crate::data_dir();
+                    let base = m.health_base.get_or_insert_with(|| crate::alerts::load(&data));
+                    m.health_alerts = crate::alerts::check(list, base);
+                    let next = crate::alerts::next(list, &crate::alerts::load(&data), update::now());
+                    crate::alerts::save(&data, &next);
+                }
                 m.health = Some(h);
                 m.health_loading = false;
             });
@@ -929,6 +1249,22 @@ fn open_dialog(ui: &AppWindow, action: &str, key: &str) {
                 l!("أضف التحويل إلى الخطة", "Add the conversion to the plan").into(),
                 false,
             ),
+            "align" => {
+                let op = ops::align_move(&m.view, &m.elsewhere, disk_n, offset)?;
+                let Op::Move { new_offset, .. } = op else { return None };
+                let shift = new_offset.abs_diff(offset);
+                (
+                    Dialog { kind: DlgKind::Confirm(vec![op]), fs_list: vec![], letters: vec![] },
+                    lf!("محاذاة {}", "Align {}", name),
+                    lf!(
+                        "يبدأ القسم عند موضع لا يقع على حد 4 كيلوبايت، فكل قراءة وكتابة فيه تمتد على قطاعين فعليين، وهذا يبطئ أقراص SSD والأقراص ذات القطاعات 4K. يُنقل القسم {} ليبدأ عند حد 1 ميغابايت، وتبقى ملفاته كما هي.",
+                        "The partition starts at a place that is not on a 4 KB boundary, so every read and write straddles two physical sectors, which slows SSDs and 4K-sector drives. It moves by {} to start on a 1 MB boundary; its files stay as they are.",
+                        size(shift)
+                    ),
+                    l!("أضف المحاذاة إلى الخطة", "Add the alignment to the plan").into(),
+                    false,
+                )
+            }
             "wipe" => (
                 Dialog { kind: DlgKind::Confirm(vec![Op::WipeFree { at }]), fs_list: vec![], letters: vec![] },
                 lf!("مسح المساحة الفارغة في {}", "Wipe the free space on {}", name),
@@ -1111,6 +1447,7 @@ fn open_dialog(ui: &AppWindow, action: &str, key: &str) {
             DLG_MERGE
         }
         DlgKind::Recover { .. } => DLG_RECOVER,
+        DlgKind::Erase { .. } => DLG_ERASE,
     };
     with(|m| m.dialog = Some(dialog));
     sync_size(ui);
@@ -1175,6 +1512,48 @@ fn open_convert_style(ui: &AppWindow, disk: u32) {
     ui.set_dlg_danger(route == Some(ops::ConvertRoute::Mbr2Gpt));
     validate(ui);
     ui.set_dlg_mode(DLG_CONFIRM);
+}
+
+/// Erase a whole disk: zeros over every sector, or the disk's own secure erase.
+fn open_erase(ui: &AppWindow, disk: u32) {
+    let Some((title, size, ssd, volumes)) = with(|m| {
+        m.view_disk(disk).map(|d| {
+            let volumes: Vec<String> = d.partitions.iter().filter_map(|p| p.letter()).map(|c| format!("{c}:")).collect();
+            (text::disk_title(d), d.size, d.ssd == Some(true), volumes)
+        })
+    }) else {
+        return;
+    };
+    with(|m| m.dialog = Some(Dialog { kind: DlgKind::Erase { disk, size }, fs_list: vec![], letters: vec![] }));
+    ui.set_dlg_title(lf!("مسح {} نهائيًا", "Erase {} for good", title).into());
+    let mut body = l!(
+        "يذهب كل ما على هذا القرص: الأقسام والملفات وجدول الأقسام، ولا يُسترجع شيء بأي برنامج.",
+        "Everything on this disk goes: partitions, files and the partition table. No program can bring any of it back."
+    )
+    .to_string();
+    if !volumes.is_empty() {
+        body.push(' ');
+        body.push_str(&lf!("ومنها: {}.", "That includes {}.", ltr(&volumes.join(" "))));
+    }
+    ui.set_dlg_body(body.into());
+    ui.set_dlg_action(l!("أضف المسح إلى الخطة", "Add the erase to the plan").into());
+    ui.set_dlg_danger(true);
+    ui.set_dlg_full(false);
+    ui.set_dlg_choices(model(vec![
+        SharedString::from(l!("كتابة أصفار فوق كل قطاع (يناسب كل الأقراص، ويطول مع الحجم)", "Zeros over every sector (any disk; takes longer the bigger it is)")),
+        SharedString::from(l!("المسح الآمن للقرص نفسه (SSD: سريع ويشمل المساحات الاحتياطية)", "The disk's own secure erase (SSD: fast, spare areas included)")),
+    ]));
+    ui.set_dlg_choice(if ssd { 1 } else { 0 });
+    ui.set_dlg_choice_label(l!("طريقة المسح", "How to erase it").into());
+    ui.set_dlg_hint(
+        l!(
+            "إن لم يقدر القرص على المسح الآمن تُكتب الأصفار بدلًا منه. الكتابة فوق SSD لا تصل إلى مساحاته الاحتياطية المخفية.",
+            "If the disk can't erase itself, zeros are written instead. Writing over an SSD doesn't reach the spare areas it keeps hidden."
+        )
+        .into(),
+    );
+    validate(ui);
+    ui.set_dlg_mode(DLG_ERASE);
 }
 
 /// Clone a disk onto another (everything on the other one goes).
@@ -1477,6 +1856,7 @@ fn dialog_ops(ui: &AppWindow) -> Option<Vec<Op>> {
             DlgKind::Clone { src, dsts } => vec![Op::CloneDisk { src: *src, dst: *dsts.get(ui.get_dlg_choice().max(0) as usize)? }],
             DlgKind::RestoreImage { path, size, dsts } => vec![Op::RestoreImage { path: path.clone(), disk: *dsts.get(ui.get_dlg_choice().max(0) as usize)?, size: *size }],
             DlgKind::Merge { keep, gone } => vec![Op::Merge { keep: *keep, gone: *gone, folder: label }],
+            DlgKind::Erase { disk, size } => vec![Op::EraseDisk { disk: *disk, size: *size, firmware: ui.get_dlg_choice() == 1 }],
             DlgKind::Recover { disk, found } => vec![Op::Recover { disk: *disk, offset: found.offset, size: found.size, fs: found.fs, letter }],
         })
     })
@@ -1496,7 +1876,13 @@ fn validate(ui: &AppWindow) {
         let mut sim = m.view.clone();
         apply_all(&mut sim, &m.elsewhere, &ops)
     });
+    // erasing a disk waits for the "I understand" switch
+    let unconfirmed = with(|m| matches!(m.dialog.as_ref().map(|d| &d.kind), Some(DlgKind::Erase { .. }))) && !ui.get_dlg_full();
     match r {
+        Ok(()) if unconfirmed => {
+            ui.set_dlg_ok(false);
+            ui.set_dlg_error(SharedString::new());
+        }
         Ok(()) => {
             ui.set_dlg_ok(true);
             ui.set_dlg_error(SharedString::new());
@@ -2130,6 +2516,23 @@ fn tick(ui: &AppWindow) {
                     changed = true;
                 }
             }
+        if let Some(job) = &m.usb_job
+            && let Some(r) = crate::usb::read(&job.path) {
+                let over = r.finished || r.error.is_some();
+                m.usb = Some(r);
+                if over {
+                    crate::usb::tidy(job);
+                    m.usb_job = None;
+                    m.usb_done = true;
+                }
+                changed = true;
+            }
+        if m.page == "tools" {
+            m.backup_ticks += 1;
+            if m.backup_ticks % 4 == 0 && reload_backups(m) {
+                changed = true;
+            }
+        }
         if let Some(job) = &m.surface_job
             && let Some(r) = surface::read(&job.path) {
                 let over = r.finished || r.cancelled || r.error.is_some();
@@ -2147,8 +2550,14 @@ fn tick(ui: &AppWindow) {
             render_space(ui, m);
             render_surface(ui, m);
             render_recover(ui, m);
+            render_backups(ui, m);
+            render_usb(ui, m);
             render_tray(ui, m);
         });
+    }
+    // the USB drive changed: read the disks again
+    if with(|m| std::mem::take(&mut m.usb_done)) {
+        reload(ui);
     }
 }
 
@@ -2277,6 +2686,10 @@ fn apply_accent(ui: &AppWindow) {
 /// Follow Windows' high contrast setting: on, every colour comes from the user's contrast theme.
 fn apply_high_contrast(ui: &AppWindow) {
     set_high_contrast(ui, rpm_win::system::high_contrast());
+    let still = !rpm_win::system::animations_on();
+    if ui.global::<Theme>().get_still() != still {
+        ui.global::<Theme>().set_still(still);
+    }
 }
 
 fn set_high_contrast(ui: &AppWindow, colors: Option<[u32; 8]>) {
@@ -2336,6 +2749,20 @@ fn build() -> Option<AppWindow> {
             result: None,
             health: None,
             health_loading: false,
+            health_alerts: Vec::new(),
+            health_base: None,
+            backups: crate::backup::load_jobs(&crate::backup::store()),
+            backup_runs: crate::backup::load_runs(&crate::backup::store()),
+            backup_sources: Vec::new(),
+            backup_note: String::new(),
+            backup_saving: false,
+            backup_ticks: 0,
+            usb_iso: None,
+            usb_disk: None,
+            usb_armed: false,
+            usb_job: None,
+            usb: None,
+            usb_done: false,
             history: apply::load_history(),
             moves: unfinished_moves(),
             updates: update::Updates::new(),
@@ -2422,12 +2849,126 @@ fn build() -> Option<AppWindow> {
         }
     });
     let w = ui.as_weak();
+    ui.on_usb_pick_iso(move || {
+        let weak = w.clone();
+        let title = l!("ملف ISO لـ Windows", "A Windows ISO file").to_string();
+        std::thread::spawn(move || {
+            let picked = rpm_win::system::pick_iso(&title);
+            let _ = slint::invoke_from_event_loop(move || {
+                let (Some(ui), Some(p)) = (weak.upgrade(), picked) else { return };
+                with(|m| {
+                    m.usb_iso = Some(p);
+                    m.usb_armed = false;
+                    m.usb = None;
+                });
+                render(&ui);
+            });
+        });
+    });
+    let w = ui.as_weak();
+    ui.on_usb_pick(move |k| {
+        with(|m| {
+            if m.usb_job.is_none() {
+                m.usb_disk = k.parse().ok();
+                m.usb_armed = false;
+                m.usb = None;
+            }
+        });
+        if let Some(ui) = w.upgrade() {
+            render(&ui);
+        }
+    });
+    let w = ui.as_weak();
+    ui.on_usb_disarm(move || {
+        with(|m| m.usb_armed = false);
+        if let Some(ui) = w.upgrade() {
+            render(&ui);
+        }
+    });
+    let w = ui.as_weak();
+    ui.on_usb_start(move || {
+        let Some(ui) = w.upgrade() else { return };
+        with(|m| {
+            if m.usb_job.is_some() {
+                return;
+            }
+            let Some(d) = m.usb_disk.and_then(|n| crate::usb::targets(&m.disks).into_iter().find(|d| d.number == n).cloned()) else { return };
+            let Some(iso) = m.usb_iso.clone() else { return };
+            if !m.usb_armed {
+                // the first click only says what will be erased
+                m.usb_armed = true;
+                return;
+            }
+            m.usb_armed = false;
+            match crate::usb::start(d.number, d.size, &iso) {
+                Ok(job) => {
+                    m.usb_job = Some(job);
+                    m.usb = None;
+                }
+                Err(e) => m.usb = Some(crate::usb::Report { disk: d.number, error: Some(e), ..Default::default() }),
+            }
+        });
+        render(&ui);
+    });
+    let w = ui.as_weak();
+    ui.on_backup_add(move || {
+        if let Some(ui) = w.upgrade() {
+            open_backup(&ui);
+        }
+    });
+    let w = ui.as_weak();
+    ui.on_backup_changed(move || {
+        if let Some(ui) = w.upgrade() {
+            check_backup(&ui);
+        }
+    });
+    let w = ui.as_weak();
+    ui.on_backup_browse(move || {
+        let weak = w.clone();
+        let title = l!("أين تُحفظ صور النسخ الاحتياطي", "Where backup images go").to_string();
+        std::thread::spawn(move || {
+            let picked = rpm_win::system::pick_folder(&title);
+            let _ = slint::invoke_from_event_loop(move || {
+                if let (Some(ui), Some(p)) = (weak.upgrade(), picked) {
+                    ui.set_bk_folder(p.display().to_string().into());
+                    check_backup(&ui);
+                }
+            });
+        });
+    });
+    let w = ui.as_weak();
+    ui.on_backup_save(move || {
+        let Some(ui) = w.upgrade() else { return };
+        let Ok(job) = backup_job(&ui) else { return };
+        let mut jobs = with(|m| m.backups.clone());
+        jobs.push(job);
+        save_backups(&ui, jobs, true);
+    });
+    let w = ui.as_weak();
+    ui.on_backup_remove(move |id| {
+        let Some(ui) = w.upgrade() else { return };
+        let jobs: Vec<_> = with(|m| m.backups.iter().filter(|j| j.id != id.as_str()).cloned().collect());
+        save_backups(&ui, jobs, false);
+    });
+    let w = ui.as_weak();
+    ui.on_backup_run(move |id| {
+        let Some(ui) = w.upgrade() else { return };
+        with(|m| {
+            m.backup_note = match crate::backup::run_now(&id) {
+                Ok(()) => l!("بدأ النسخ الاحتياطي. تظهر نتيجته هنا حين ينتهي.", "The backup started. Its result shows here when it ends.").into(),
+                Err(e) => fsi(&e),
+            };
+        });
+        render(&ui);
+    });
+    let w = ui.as_weak();
     ui.on_disk_action(move |a, n| {
         let Some(ui) = w.upgrade() else { return };
         match a.as_str() {
             "convert-style" => open_convert_style(&ui, n as u32),
             "clone" => open_clone(&ui, n as u32),
             "image" => open_save_image(&ui, n as u32, None),
+            "erase" => open_erase(&ui, n as u32),
             "surface" => {
                 with(|m| {
                     m.page = "tools".into();
@@ -2792,6 +3333,8 @@ pub fn run() -> ExitCode {
         return ExitCode::FAILURE;
     }
     reload(&ui);
+    // a light health check in the background: the Disks page warns if a disk needs a look
+    load_health(&ui);
     // the app closed unexpectedly last time: offer the report it saved, once
     let data = crate::data_dir();
     ui.set_has_crash(crate::crash::newest(&data).is_some());

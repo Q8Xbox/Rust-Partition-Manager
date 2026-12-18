@@ -187,6 +187,8 @@ pub fn op_title(disks: &[Disk], op: &Op) -> String {
         Op::SaveImage { disk, part: None, path } => lf!("حفظ القرص {} في الصورة {}", "Save disk {} to the image {}", disk, ltr(file_name(path))),
         Op::SaveImage { part: Some(at), path, .. } => lf!("حفظ {} في الصورة {}", "Save {} to the image {}", name(at.disk, at.offset), ltr(file_name(path))),
         Op::RestoreImage { path, disk, .. } => lf!("استعادة الصورة {} على القرص {}", "Restore the image {} onto disk {}", ltr(file_name(path)), disk),
+        Op::EraseDisk { disk, firmware: true, .. } => lf!("مسح القرص {} نهائيًا بالمسح الآمن للقرص نفسه", "Erase disk {} for good with the disk's own secure erase", disk),
+        Op::EraseDisk { disk, .. } => lf!("مسح القرص {} نهائيًا بكتابة أصفار فوقه كله", "Erase disk {} for good with zeros over every sector", disk),
     }
 }
 
@@ -254,6 +256,10 @@ pub fn op_note(op: &Op) -> &'static str {
             "تُنسخ الأقسام إلى ملف صورة VHDX، ولا يتغير شيء على القرص. الأقسام المستعملة تُقرأ من نسخة ظل، ومن NTFS تُنسخ المساحة المستعملة فقط. يفتح Windows الملف كقرص بالنقر عليه مرتين، فتُستعرض ملفاته.",
             "The partitions are copied to a VHDX image file and nothing on the disk changes. Partitions in use are read from a shadow copy, and on NTFS only the space in use is copied. Windows opens the file as a disk when you double-click it, so its files can be browsed."
         ),
+        Op::EraseDisk { .. } => l!(
+            "يذهب كل ما على القرص نهائيًا: الأقسام والملفات وجدول الأقسام، ولا شيء يعيده. يبقى القرص فارغًا غير مهيأ.",
+            "Everything on the disk is gone for good: partitions, files and the partition table, and nothing can bring it back. The disk is left empty, not initialized."
+        ),
         Op::RestoreImage { .. } => l!(
             "يُمسح كل ما على القرص ويُكتب مكانه ما في الصورة، بهوية الأقراص المحفوظة فيها. يُحفظ جدول الأقسام الحالي أولًا.",
             "Everything on the disk is erased and replaced with what the image holds, with the disk identity saved in it. The current partition table is saved first."
@@ -298,7 +304,7 @@ pub fn op_error(e: &OpError) -> String {
         OpError::CheckFs => l!("يفحص Windows أنظمة NTFS وFAT32 وexFAT فقط (ReFS يصلح نفسه).", "Windows checks NTFS, FAT32 and exFAT only (ReFS repairs itself).").into(),
         OpError::Hidden => l!("القسم مخفي. أظهره أولًا.", "The partition is hidden. Show it first.").into(),
         OpError::NoSplit => l!("لا مساحة فارغة تكفي لقسم جديد: الملفات تملأ القسم تقريبًا.", "Not enough free space for a new partition: the files nearly fill it.").into(),
-        OpError::Logical => l!("الأقسام المنطقية داخل قسم ممتد تبقى كما هي.", "Logical partitions inside an extended partition are left as they are.").into(),
+        OpError::Logical => l!("لا يتم هذا مع الأقسام المنطقية داخل قسم ممتد.", "This can't be done with logical partitions inside an extended partition.").into(),
         OpError::SameDisk => l!("اختر قرصًا آخر هدفًا للاستنساخ.", "Choose another disk to clone onto.").into(),
         OpError::DiskTooSmall(n) => lf!("القرص الهدف أصغر من اللازم: يحتاج إلى {} على الأقل.", "The target disk is too small: it needs at least {}.", size(*n)),
         OpError::NoType(k) => lf!("لا مقابل لنوع «{}» في الجدول الآخر.", "The other table type has no equivalent for “{}”.", kind_name(*k)),
@@ -368,6 +374,21 @@ pub fn op_result(op: &Op, note: &str) -> String {
             "The table is back, but these drive letters are in use now, so Windows gave the partitions others: {}",
             ltr(&n[8..])
         ),
+        (Op::EraseDisk { .. }, "firmware") => l!(
+            "مسح متحكم القرص كل شيء، ومعه المساحات الاحتياطية المخفية. القرص الآن فارغ؛ هيّئه قبل استعماله.",
+            "The disk's controller erased everything, its hidden spare areas too. The disk is empty now; initialize it before use."
+        )
+        .into(),
+        (Op::EraseDisk { .. }, "zeros") => l!(
+            "كُتبت أصفار فوق كل قطاع. القرص الآن فارغ؛ هيّئه قبل استعماله.",
+            "Zeros were written over every sector. The disk is empty now; initialize it before use."
+        )
+        .into(),
+        (Op::EraseDisk { .. }, "zeros-instead") => l!(
+            "لا يقدر متحكم هذا القرص على مسح نفسه، فكُتبت أصفار فوق كل قطاع بدلًا من ذلك. قد تبقى بيانات قديمة في المساحات الاحتياطية التي يخفيها SSD.",
+            "This disk's controller can't erase itself, so zeros were written over every sector instead. Spare areas an SSD keeps hidden may still hold old data."
+        )
+        .into(),
         (Op::RepairBoot, "boot") => l!("كُتبت ملفات الإقلاع من جديد.", "The boot files were written again.").into(),
         _ => String::new(),
     }

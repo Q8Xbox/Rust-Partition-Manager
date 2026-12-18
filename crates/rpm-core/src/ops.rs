@@ -85,6 +85,14 @@ pub enum Op {
     /// Put an image made by SaveImage on `disk`, replacing everything on it as a clone does.
     /// `size` is the image's disk size; the disk must be at least that large.
     RestoreImage { path: String, disk: u32, size: u64 },
+    /// Erase a whole disk for good: its partition table and every sector. `firmware`: ask the
+    /// disk's own controller to sanitize itself (an SSD clears its spare areas too), and write
+    /// zeros over every sector if it can't. `size` is the disk's size, which must still match.
+    EraseDisk {
+        disk: u32,
+        size: u64,
+        firmware: bool,
+    },
 }
 
 /// How a disk changes table style (see `Op::ConvertStyle`).
@@ -102,7 +110,7 @@ impl Op {
     /// The partition it works on, if any.
     pub fn target(&self) -> Option<Target> {
         match self {
-            Op::Initialize { .. } | Op::ConvertStyle { .. } | Op::Create { .. } | Op::CloneDisk { .. } | Op::Recover { .. } | Op::RepairBoot | Op::RestoreTable { .. } | Op::ResumeMove { .. } | Op::RestoreImage { .. } => None,
+            Op::Initialize { .. } | Op::ConvertStyle { .. } | Op::Create { .. } | Op::CloneDisk { .. } | Op::Recover { .. } | Op::RepairBoot | Op::RestoreTable { .. } | Op::ResumeMove { .. } | Op::RestoreImage { .. } | Op::EraseDisk { .. } => None,
             Op::SaveImage { part, .. } => *part,
             Op::Merge { keep, .. } => Some(*keep),
             Op::Move { at, .. } | Op::Copy { at, .. } => Some(*at),
@@ -120,18 +128,23 @@ impl Op {
 
     /// Erases data (asks with a red button).
     pub fn destructive(&self) -> bool {
-        matches!(self, Op::Delete { .. } | Op::Format { .. } | Op::Initialize { .. } | Op::CloneDisk { .. } | Op::RestoreTable { .. } | Op::RestoreImage { .. })
+        matches!(self, Op::Delete { .. } | Op::Format { .. } | Op::Initialize { .. } | Op::CloneDisk { .. } | Op::RestoreTable { .. } | Op::RestoreImage { .. } | Op::EraseDisk { .. })
     }
 
     /// Works on raw sectors or the partition table itself; long, and not to be interrupted.
     pub fn raw(&self) -> bool {
-        matches!(self, Op::Move { .. } | Op::Copy { .. } | Op::CloneDisk { .. } | Op::Recover { .. } | Op::RestoreTable { .. } | Op::ResumeMove { .. } | Op::SaveImage { .. } | Op::RestoreImage { .. })
+        matches!(
+            self,
+            Op::Move { .. } | Op::Copy { .. } | Op::CloneDisk { .. } | Op::Recover { .. } | Op::RestoreTable { .. } | Op::ResumeMove { .. } | Op::SaveImage { .. } | Op::RestoreImage { .. } | Op::EraseDisk { .. }
+        )
     }
 
     /// The disks whose partition table it may change (their tables are saved before an apply).
     pub fn changed_disks(&self) -> Vec<u32> {
         match self {
-            Op::Initialize { disk } | Op::ConvertStyle { disk, .. } | Op::Create { disk, .. } | Op::Recover { disk, .. } | Op::RestoreTable { disk, .. } | Op::ResumeMove { disk, .. } | Op::RestoreImage { disk, .. } => vec![*disk],
+            Op::Initialize { disk } | Op::ConvertStyle { disk, .. } | Op::Create { disk, .. } | Op::Recover { disk, .. } | Op::RestoreTable { disk, .. } | Op::ResumeMove { disk, .. } | Op::RestoreImage { disk, .. } | Op::EraseDisk { disk, .. } => {
+                vec![*disk]
+            }
             Op::Copy { disk, .. } => vec![*disk],
             Op::CloneDisk { dst, .. } => vec![*dst],
             Op::Merge { keep, gone, .. } => vec![keep.disk, gone.disk],
@@ -322,7 +335,6 @@ pub fn rights(disk: &Disk, p: &Partition) -> Rights {
         moving: (if p.kind == Kind::Recovery { None } else { protected(p) })
             .or(windows)
             .or_else(|| encrypted(p))
-            .or_else(|| p.logical.then_some(OpError::Logical))
             .or_else(|| {
                 // the slack a GPT disk keeps at its end (a megabyte or two) is no room to move in
                 let (lo, hi) = move_range(disk, p);
@@ -333,9 +345,22 @@ pub fn rights(disk: &Disk, p: &Partition) -> Rights {
     }
 }
 
+/// Room kept in front of a logical partition for its extended table (EBR): one sector of the
+/// largest size, before the 1 MB grid.
+const EBR_ROOM: u64 = 4096;
+
 /// The span a partition may move within: from the end of the partition before it to the start
-/// of the one after it (or the table's limits), aligned.
+/// of the one after it (or the table's limits), aligned. A logical partition stays inside its
+/// extended partition, with room in front of it for its extended table.
 pub fn move_range(disk: &Disk, p: &Partition) -> (u64, u64) {
+    if p.logical
+        && let Some(c) = disk.partitions.iter().find(|c| c.kind == Kind::Extended && c.offset <= p.offset && c.end() >= p.end())
+    {
+        let inside = disk.partitions.iter().filter(|q| q.logical && q.offset != p.offset && q.offset >= c.offset && q.end() <= c.end());
+        let lo = inside.clone().filter(|q| q.end() <= p.offset).map(Partition::end).max().unwrap_or(c.offset);
+        let hi = inside.filter(|q| q.offset >= p.end()).map(|q| q.offset - EBR_ROOM).min().unwrap_or(c.end());
+        return (align_up(lo + EBR_ROOM), hi);
+    }
     let others = disk.partitions.iter().filter(|q| q.offset != p.offset);
     let lo = others.clone().filter(|q| q.end() <= p.offset).map(Partition::end).max().unwrap_or(0).max(disk.usable_start);
     let hi = others.filter(|q| q.offset >= p.end()).map(|q| q.offset).min().unwrap_or(u64::MAX).min(disk.limit());
@@ -760,7 +785,6 @@ pub fn apply(disks: &mut [Disk], elsewhere: &BTreeSet<char>, op: &Op) -> Result<
             if let Some(e) = rights(d, &d.partitions[i]).moving {
                 return Err(e);
             }
-            no_chain(d)?;
             let p = &d.partitions[i];
             if *new_offset == p.offset {
                 return Err(OpError::Nothing);
@@ -790,7 +814,6 @@ pub fn apply(disks: &mut [Disk], elsewhere: &BTreeSet<char>, op: &Op) -> Result<
             if d.style == Style::Raw {
                 return Err(OpError::Raw);
             }
-            no_chain(d)?;
             if offset % ALIGN != 0 {
                 return Err(OpError::NotAligned);
             }
@@ -840,10 +863,6 @@ pub fn apply(disks: &mut [Disk], elsewhere: &BTreeSet<char>, op: &Op) -> Result<
             if s.partitions.is_empty() {
                 return Err(OpError::Nothing);
             }
-            // logical partitions hang off a chain of extra tables this program does not write
-            if s.partitions.iter().any(|p| p.logical || p.kind == Kind::Extended) {
-                return Err(OpError::Logical);
-            }
             if s.partitions.iter().any(|p| encrypted(p).is_some()) {
                 return Err(OpError::Encrypted);
             }
@@ -876,7 +895,6 @@ pub fn apply(disks: &mut [Disk], elsewhere: &BTreeSet<char>, op: &Op) -> Result<
             if d.style == Style::Raw {
                 return Err(OpError::Raw);
             }
-            no_chain(d)?;
             if offset % 512 != 0 || size % 512 != 0 {
                 return Err(OpError::NotAligned);
             }
@@ -954,6 +972,17 @@ pub fn apply(disks: &mut [Disk], elsewhere: &BTreeSet<char>, op: &Op) -> Result<
             }
             d.partitions = l.partitions();
         }
+        Op::EraseDisk { disk, size, .. } => {
+            erasable(disks, *disk)?;
+            let d = disks.iter_mut().find(|d| d.number == *disk).ok_or(OpError::NoDisk)?;
+            if d.size != *size {
+                return Err(OpError::Changed);
+            }
+            d.style = Style::Raw;
+            d.partitions.clear();
+            d.usable_start = 0;
+            d.usable_end = d.size;
+        }
         Op::ResumeMove { disk, from, to, size } => {
             let d = disks.iter_mut().find(|d| d.number == *disk).ok_or(OpError::NoDisk)?;
             let p = d.partitions.iter_mut().find(|p| p.offset == *from && p.size == *size).ok_or(OpError::NoPartition)?;
@@ -984,9 +1013,6 @@ pub fn apply(disks: &mut [Disk], elsewhere: &BTreeSet<char>, op: &Op) -> Result<
                     if d.partitions.is_empty() {
                         return Err(OpError::Nothing);
                     }
-                    if d.partitions.iter().any(|p| p.logical || p.kind == Kind::Extended) {
-                        return Err(OpError::Logical);
-                    }
                     if d.partitions.iter().any(|p| encrypted(p).is_some()) {
                         return Err(OpError::Encrypted);
                     }
@@ -997,7 +1023,8 @@ pub fn apply(disks: &mut [Disk], elsewhere: &BTreeSet<char>, op: &Op) -> Result<
                 return Err(OpError::ImageOnSource);
             }
             // NTFS copies what is in use; anything else is copied whole
-            let need: u64 = sources.iter().map(|p| p.volume.as_ref().filter(|v| v.fs_kind() == Some(Fs::Ntfs)).map_or(p.size, |v| v.used())).sum();
+            // an extended partition's own data are its logical partitions, counted one by one
+            let need: u64 = sources.iter().filter(|p| p.kind != Kind::Extended).map(|p| p.volume.as_ref().filter(|v| v.fs_kind() == Some(Fs::Ntfs)).map_or(p.size, |v| v.used())).sum();
             if let Some(v) = disks.iter_mut().flat_map(|d| d.partitions.iter_mut()).filter_map(|p| p.volume.as_mut()).find(|v| v.letter == Some(letter)) {
                 if v.free < need {
                     return Err(OpError::NoSpaceForImage(need));
@@ -1038,7 +1065,21 @@ pub fn apply(disks: &mut [Disk], elsewhere: &BTreeSet<char>, op: &Op) -> Result<
     Ok(())
 }
 
-/// The disk engine writes partition tables itself, and not MBR's chain of extended tables.
+/// Whether a whole disk may be erased: never the one Windows runs from, nor the one holding the
+/// boot partition it starts with (when its own disk has none).
+pub fn erasable(disks: &[Disk], disk: u32) -> Result<(), OpError> {
+    let d = disks.iter().find(|d| d.number == disk).ok_or(OpError::NoDisk)?;
+    let boots = |d: &Disk| d.partitions.iter().any(|p| p.kind == Kind::Efi || p.active);
+    let windows = disks.iter().find(|d| d.partitions.iter().any(Partition::is_windows));
+    if d.partitions.iter().any(Partition::is_windows) || (boots(d) && windows.is_some_and(|w| !boots(w))) {
+        return Err(OpError::SystemDisk);
+    }
+    if d.dynamic() {
+        return Err(OpError::Dynamic);
+    }
+    Ok(())
+}
+
 /// The drive letter of an image file's full path ("E:\\Backups\\disk 1.vhdx").
 pub fn image_letter(path: &str) -> Result<char, OpError> {
     let b: Vec<char> = path.chars().collect();
@@ -1068,10 +1109,6 @@ pub fn restorable(layout: &str, disk_size: u64) -> Result<crate::table::Layout, 
     Ok(l)
 }
 
-fn no_chain(d: &Disk) -> Result<(), OpError> {
-    if d.partitions.iter().any(|p| p.kind == Kind::Extended) { Err(OpError::Logical) } else { Ok(()) }
-}
-
 fn check_letter(l: char, taken: &BTreeSet<char>) -> Result<(), OpError> {
     if !LETTERS.contains(&l) {
         return Err(OpError::BadLetter);
@@ -1083,6 +1120,23 @@ fn check_letter(l: char, taken: &BTreeSet<char>) -> Result<(), OpError> {
 }
 
 /// The disks as they will be after the whole plan, or the first operation that cannot run.
+/// The move that aligns a misaligned partition: to the next 1 MiB boundary, or the one before,
+/// whichever the planner allows; None when neither can be done (no room beside it, or the
+/// partition can't move).
+pub fn align_move(disks: &[Disk], elsewhere: &BTreeSet<char>, disk: u32, offset: u64) -> Option<Op> {
+    let d = disks.iter().find(|d| d.number == disk)?;
+    let p = d.by_offset(offset)?;
+    if !p.misaligned() {
+        return None;
+    }
+    let at = Target { disk, offset, size: p.size };
+    [align_up(offset), align_down(offset)]
+        .into_iter()
+        .filter(|&o| o != offset)
+        .map(|new_offset| Op::Move { at, new_offset })
+        .find(|op| simulate(disks, elsewhere, std::slice::from_ref(op)).is_ok())
+}
+
 pub fn simulate(disks: &[Disk], elsewhere: &BTreeSet<char>, plan: &[Op]) -> Result<Vec<Disk>, (usize, OpError)> {
     let mut sim = disks.to_vec();
     for (i, op) in plan.iter().enumerate() {
@@ -1376,6 +1430,100 @@ mod tests {
         assert_eq!(rights(&w, &w.partitions[2]).moving, Some(OpError::WindowsVolume));
         assert_eq!(rights(&w, &w.partitions[3]).moving, None);
         assert_eq!(rights(&w, &w.partitions[0]).moving, Some(OpError::Protected(Kind::Efi)));
+    }
+
+    /// A 1 TiB MBR disk: D: (100 GiB), an extended partition (900 MiB from 101 GiB) holding two
+    /// logical partitions of 300 MiB, each 1 MiB after the one before (as diskpart makes them).
+    fn extended_disk(number: u32) -> Disk {
+        use crate::layout::tests::part;
+        let mut d = data_disk(number);
+        d.style = Style::Mbr;
+        d.usable_end = d.size;
+        let base = 1 + 100 * 1024;
+        d.partitions.truncate(1);
+        d.partitions.push(part(base, 900, Kind::Extended, None));
+        for (i, at) in [base + 1, base + 302].into_iter().enumerate() {
+            let mut l = part(at, 300, Kind::Basic, Some(['L', 'M'][i]));
+            l.logical = true;
+            d.partitions.push(l);
+        }
+        d
+    }
+
+    #[test]
+    fn logical_partitions_move_inside_their_extended_partition() {
+        let d = extended_disk(1);
+        let (c, first, second) = (d.partitions[1].clone(), d.partitions[2].clone(), d.partitions[3].clone());
+        // room for an EBR in front, the 1 MiB grid, and the next partition's EBR behind
+        assert_eq!(move_range(&d, &second), (first.end() + MIB, c.end()));
+        assert_eq!(move_range(&d, &first), (c.offset + MIB, second.offset - 4096));
+        assert_eq!(rights(&d, &first).moving, Some(OpError::NoRoom), "boxed in");
+        assert_eq!(rights(&d, &second).moving, None);
+        let at = Target { disk: 1, offset: second.offset, size: second.size };
+        let sim = simulate(std::slice::from_ref(&d), &none(), &[Op::Move { at, new_offset: second.offset + 100 * MIB }]).unwrap();
+        assert!(sim[0].partitions.iter().any(|p| p.logical && p.offset == second.offset + 100 * MIB));
+        // not right against the partition before it, and never out of the extended partition
+        for bad in [first.end(), c.end() - 200 * MIB] {
+            assert_eq!(simulate(std::slice::from_ref(&d), &none(), &[Op::Move { at, new_offset: bad }]).unwrap_err().1, OpError::NoRoom);
+        }
+        // the extended partition itself stays
+        assert_eq!(rights(&d, &c).moving, Some(OpError::Protected(Kind::Extended)));
+    }
+
+    #[test]
+    fn disks_with_logical_partitions_copy_clone_and_image() {
+        let w = disk();
+        let d = extended_disk(1);
+        let mut blank = data_disk(2);
+        blank.partitions.clear();
+        let sim = simulate(&[w.clone(), d.clone(), blank.clone()], &none(), &[Op::CloneDisk { src: 1, dst: 2 }]).unwrap();
+        assert_eq!(sim[2].partitions.iter().filter(|p| p.logical).count(), 2);
+        // a logical partition copied to another disk; and a copy into the free space after the
+        // extended partition, as a primary one
+        let l = Target { disk: 1, offset: d.partitions[2].offset, size: d.partitions[2].size };
+        simulate(&[w.clone(), d.clone(), blank.clone()], &none(), &[Op::Copy { at: l, disk: 2, offset: MIB, letter: None }]).unwrap();
+        let after = d.partitions[1].end().next_multiple_of(GIB);
+        simulate(&[w.clone(), d.clone()], &none(), &[Op::Copy { at: target(&d, 0), disk: 1, offset: after, letter: None }]).unwrap();
+        // a whole-disk image counts the logical partitions once, not again as the extended one
+        let op = Op::SaveImage { disk: 1, part: None, path: r"C:\Images\disk 1.vhdx".into() };
+        let used: u64 = d.partitions.iter().filter_map(|p| p.volume.as_ref()).map(Volume::used).sum();
+        assert_eq!(simulate(&[w, d], &none(), &[op]).unwrap_err().1, OpError::NoSpaceForImage(used), "C: in the sample has less room than that");
+    }
+
+    #[test]
+    fn whole_disks_are_erased_but_never_windows_own() {
+        let w = disk();
+        let d = data_disk(1);
+        let op = |n: u32, size: u64| Op::EraseDisk { disk: n, size, firmware: false };
+        let sim = simulate(&[w.clone(), d.clone()], &none(), &[op(1, d.size)]).unwrap();
+        assert!(sim[1].partitions.is_empty() && sim[1].style == Style::Raw);
+        assert!(op(1, d.size).destructive() && op(1, d.size).raw());
+        assert_eq!(simulate(&[w.clone(), d.clone()], &none(), &[op(0, w.size)]).unwrap_err().1, OpError::SystemDisk);
+        assert_eq!(simulate(&[w.clone(), d.clone()], &none(), &[op(1, d.size + 1)]).unwrap_err().1, OpError::Changed);
+        // an old Windows' EFI partition on another disk may go; the one this Windows starts
+        // from (its own disk has none) may not
+        let mut other = d.clone();
+        other.partitions[0].kind = Kind::Efi;
+        assert!(erasable(&[w.clone(), other.clone()], 1).is_ok());
+        let mut bare = w.clone();
+        bare.partitions.retain(|p| p.kind != Kind::Efi);
+        assert_eq!(erasable(&[bare, other], 1), Err(OpError::SystemDisk));
+    }
+
+    #[test]
+    fn misaligned_partitions_move_to_the_grid() {
+        let mut d = data_disk(1);
+        // E: starts 63 sectors after D: ends, as Windows XP made them
+        d.partitions[1].offset += 63 * 512;
+        let e = d.partitions[1].clone();
+        assert!(e.misaligned() && !d.partitions[0].misaligned());
+        let op = align_move(std::slice::from_ref(&d), &none(), 1, e.offset).expect("room after it");
+        assert_eq!(op, Op::Move { at: Target { disk: 1, offset: e.offset, size: e.size }, new_offset: align_up(e.offset) });
+        // aligned ones need nothing; one with no room either side gets nothing
+        assert_eq!(align_move(std::slice::from_ref(&d), &none(), 1, d.partitions[0].offset), None);
+        let mut full = d.clone();
+        full.partitions[1].size = full.limit() - full.partitions[1].offset;
+        assert_eq!(align_move(std::slice::from_ref(&full), &none(), 1, e.offset), None);
     }
 
     #[test]

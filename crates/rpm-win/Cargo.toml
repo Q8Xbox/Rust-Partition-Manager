@@ -9,6 +9,7 @@ rpm-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 winreg = "0.56"
+crc32fast = "1.5"
 windows = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",

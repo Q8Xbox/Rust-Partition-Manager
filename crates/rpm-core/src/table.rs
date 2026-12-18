@@ -240,6 +240,85 @@ impl Layout {
         out
     }
 
+    /// MBR: lay out the chain of extended tables again, from the four primary slots and the
+    /// logical partitions wherever they are. Windows' layout holds the chain as groups of four
+    /// entries after the first four, one group per extended table (EBR): the logical partition
+    /// it describes, then a link to the next EBR. Windows writes the EBRs from that. Each EBR
+    /// sits in front of its partition: the first at the start of the extended partition, the
+    /// others where they were if that still fits, otherwise up to 1 MB in front of their
+    /// partition. GPT tables are left as they are.
+    pub fn chain(&mut self, sector: u64) -> Result<(), String> {
+        if self.style != Style::Mbr {
+            return Ok(());
+        }
+        let sector = sector.max(512);
+        let extended = |e: &Entry| e.length > 0 && kind_from_mbr(e.mbr_type) == Kind::Extended;
+        while self.entries.len() < 4 {
+            self.entries.push(Entry::empty());
+        }
+        let lba = |x: u64| u32::try_from(x / sector).map_err(|_| "past the reach of MBR".to_string());
+        let mut out: Vec<Entry> = self.entries[..4].to_vec();
+        for e in out.iter_mut() {
+            if e.length == 0 || e.mbr_type == 0 {
+                *e = Entry::empty();
+            } else {
+                e.hidden_sectors = lba(e.offset)?;
+            }
+        }
+        let rest = &self.entries[4..];
+        let mut logical: Vec<Entry> = rest.iter().filter(|e| e.length > 0 && e.mbr_type != 0 && !extended(e)).cloned().collect();
+        logical.sort_by_key(|e| e.offset);
+        let links: Vec<u64> = rest.iter().filter(|e| extended(e)).map(|e| e.offset).collect();
+        let containers: Vec<(u64, u64)> = out.iter().filter(|e| extended(e)).map(|e| (e.offset, e.offset + e.length)).collect();
+        let (start, end) = match containers.as_slice() {
+            [] if logical.is_empty() => {
+                self.entries = out;
+                return Ok(());
+            }
+            [] => return Err("logical partitions without an extended partition".into()),
+            [c] => *c,
+            _ => return Err("more than one extended partition".into()),
+        };
+        // where each EBR goes
+        let mut ebrs = Vec::with_capacity(logical.len());
+        let mut prev_end = start;
+        for (k, l) in logical.iter().enumerate() {
+            let ebr = if k == 0 {
+                start
+            } else {
+                let fits = |x: u64| x >= prev_end && x + sector <= l.offset && x.is_multiple_of(sector);
+                match links.iter().copied().filter(|&x| fits(x)).max() {
+                    Some(x) => x,
+                    None if l.offset >= prev_end + sector => l.offset - (l.offset - prev_end).min(crate::model::MIB) / sector * sector,
+                    None => return Err("a logical partition has no room in front of it for its extended table".into()),
+                }
+            };
+            if l.offset < ebr + sector || l.offset + l.length > end {
+                return Err("a logical partition does not fit inside the extended partition".into());
+            }
+            ebrs.push(ebr);
+            prev_end = l.offset + l.length;
+        }
+        if logical.is_empty() {
+            // an empty first EBR: nothing is left over from older tables
+            out.extend((0..4).map(|_| Entry::empty()));
+        }
+        for (k, l) in logical.iter().enumerate() {
+            let mut e = l.clone();
+            e.hidden_sectors = lba(l.offset - ebrs[k])?;
+            e.boot = false;
+            let link = match (logical.get(k + 1), ebrs.get(k + 1)) {
+                (Some(n), Some(&x)) => {
+                    Entry { offset: x, length: n.offset + n.length - x, mbr_type: 0x05, hidden_sectors: lba(x - start)?, ..Entry::empty() }
+                }
+                _ => Entry::empty(),
+            };
+            out.extend([e, link, Entry::empty(), Entry::empty()]);
+        }
+        self.entries = out;
+        Ok(())
+    }
+
     /// Put a new entry in: GPT appends, MBR takes a free primary slot.
     pub fn add(&mut self, mut e: Entry) -> Result<(), String> {
         if self.style == Style::Gpt {
@@ -311,6 +390,85 @@ mod tests {
         assert_eq!(&b[8..], &[0x87, 0xC0, 0x68, 0xB6, 0xB7, 0x26, 0x99, 0xC7]);
         assert!(guid_bytes("nope").is_none());
     }
+    fn mbr_entry(offset_mib: u64, len_mib: u64, t: u8, hidden: u64) -> Entry {
+        Entry { offset: offset_mib * MIB, length: len_mib * MIB, mbr_type: t, hidden_sectors: hidden as u32, number: 1, ..Entry::empty() }
+    }
+
+    /// As Windows reads a disk diskpart gave a primary partition, an extended one, and two
+    /// logical partitions in it (each EBR 1 MB in front of its partition).
+    fn with_logicals() -> Layout {
+        let e = Entry::empty;
+        let entries = vec![
+            mbr_entry(1, 100, 0x07, 2048),
+            Entry { number: 0, ..mbr_entry(101, 900, 0x0F, 101 * 2048) },
+            e(),
+            e(),
+            mbr_entry(102, 300, 0x07, 2048),
+            Entry { number: 0, ..mbr_entry(402, 301, 0x05, 301 * 2048) },
+            e(),
+            e(),
+            mbr_entry(403, 300, 0x07, 2048),
+            e(),
+            e(),
+            e(),
+        ];
+        Layout { style: Style::Mbr, signature: 1, disk_id: [0; 16], usable_start: 0, usable_length: 0, max_count: 0, entries }
+    }
+
+    #[test]
+    fn a_chain_windows_wrote_comes_out_the_same() {
+        let mut l = with_logicals();
+        l.chain(512).unwrap();
+        assert_eq!(l, with_logicals());
+        let parts = l.partitions();
+        assert_eq!(parts.iter().filter(|p| p.logical).count(), 2);
+    }
+
+    #[test]
+    fn a_moved_logical_partition_gets_its_chain_rewritten() {
+        // the second logical partition moves on: its EBR stays where it was
+        let mut l = with_logicals();
+        l.entries[8].offset = 500 * MIB;
+        l.chain(512).unwrap();
+        assert_eq!((l.entries[8].offset, l.entries[8].hidden_sectors), (500 * MIB, 98 * 2048));
+        assert_eq!((l.entries[5].offset, l.entries[5].length), (402 * MIB, 398 * MIB));
+        // the first one moves on past the old EBR: that EBR moves to 1 MB before its partition
+        let mut l = with_logicals();
+        l.entries[4].offset = 150 * MIB;
+        l.entries[8].offset = 460 * MIB;
+        l.chain(512).unwrap();
+        assert_eq!(l.entries[4].hidden_sectors, 49 * 2048, "relative to the first EBR, at the start of the extended partition");
+        assert_eq!((l.entries[5].offset, l.entries[5].length, l.entries[5].hidden_sectors), (459 * MIB, 301 * MIB, 358 * 2048));
+        assert_eq!(l.entries[8].hidden_sectors, 2048);
+        // entries in any order come out as groups
+        let mut l = with_logicals();
+        l.entries.swap(4, 8);
+        l.chain(512).unwrap();
+        assert_eq!(l, with_logicals());
+        assert_eq!(Layout::parse(&l.bytes()).unwrap().entries.len(), 12);
+    }
+
+    #[test]
+    fn a_chain_that_cannot_be_written_is_refused() {
+        // no room for the first EBR
+        let mut l = with_logicals();
+        l.entries[4].offset = 101 * MIB;
+        assert!(l.chain(512).is_err());
+        // the second partition right against the first: nowhere for its EBR
+        let mut l = with_logicals();
+        l.entries[8].offset = 402 * MIB;
+        assert!(l.chain(512).is_err());
+        // out of the extended partition
+        let mut l = with_logicals();
+        l.entries[8].offset = 900 * MIB;
+        assert!(l.chain(512).is_err());
+        // an extended partition with nothing in it keeps an empty first EBR
+        let mut l = with_logicals();
+        l.entries.truncate(4);
+        l.chain(512).unwrap();
+        assert_eq!(l.entries.len(), 8);
+    }
+
     #[test]
     fn layouts_round_trip_through_bytes() {
         let mut e = Entry::empty();

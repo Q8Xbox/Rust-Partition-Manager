@@ -3596,6 +3596,7 @@ dependencies = [
 name = "rpm-win"
 version = "0.2.4"
 dependencies = [
+ "crc32fast",
  "rpm-core",
  "serde",
  "serde_json",
