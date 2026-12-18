@@ -1,7 +1,6 @@
-Scheduled backups: a disk or a partition saved to a VHDX image every day or every week, keeping the last few images.
-A USB drive to install Windows from a Windows ISO, bootable on UEFI and older BIOS PCs.
-Erase a whole disk with zeros, or with the SSD's own secure erase. The disk Windows runs from is refused.
-Health alerts at start: a disk reporting a problem, running hot, nearly worn out, or with new errors.
-SSD alignment check: a misaligned partition is marked, and one click moves it onto a proper boundary.
-Every move, copy and clone is read back and compared with the original before it counts as done.
-Logical partitions inside an MBR extended partition can now be moved, copied and recovered.
+Clone a disk onto a smaller or larger one: the largest partition is resized to fit, so moving Windows to a smaller SSD takes one step.
+BitLocker data volumes can now be moved, resized and copied: protection is suspended for the change and turned back on after it.
+Incremental backups: after a full image, the next runs save only what changed.
+Backups can go to a network folder (NAS), with a user name and a password kept encrypted on this PC.
+A notification when a scheduled backup fails.
+Open files in any backup image to copy single files out, without restoring it.

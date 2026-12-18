@@ -6,6 +6,8 @@ All notable changes to Rust Partition Manager. The format follows
 
 ## [Unreleased]
 
+## [0.2.6] - 2026-12-18
+
 ### Added
 - **Clone onto a smaller or larger disk:** the largest partition (Windows' own, when there) is
   shrunk or grown to fit, and the partitions after it move with it. Shrinking goes through
@@ -110,7 +112,8 @@ The first public release.
 - English and a full right-to-left Arabic interface; light and dark themes follow the system.
 - Signed self-update from **About → Check for updates**.
 
-[Unreleased]: https://github.com/Q8Xbox/Rust-Partition-Manager/compare/v0.2.5...HEAD
+[Unreleased]: https://github.com/Q8Xbox/Rust-Partition-Manager/compare/v0.2.6...HEAD
+[0.2.6]: https://github.com/Q8Xbox/Rust-Partition-Manager/compare/v0.2.5...v0.2.6
 [0.2.5]: https://github.com/Q8Xbox/Rust-Partition-Manager/compare/v0.2.4...v0.2.5
 [0.2.4]: https://github.com/Q8Xbox/Rust-Partition-Manager/compare/v0.2.3...v0.2.4
 [0.2.3]: https://github.com/Q8Xbox/Rust-Partition-Manager/compare/v0.2.2...v0.2.3
