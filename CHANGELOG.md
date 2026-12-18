@@ -6,6 +6,8 @@ All notable changes to Rust Partition Manager. The format follows
 
 ## [Unreleased]
 
+## [0.2.4] - 2026-12-18
+
 ### Added
 - **Restore table** gives the partitions back the drive letters they had when the table was
   saved, when those letters are still free.
@@ -59,6 +61,7 @@ The first public release.
 - English and a full right-to-left Arabic interface; light and dark themes follow the system.
 - Signed self-update from **About → Check for updates**.
 
-[Unreleased]: https://github.com/Q8Xbox/Rust-Partition-Manager/compare/v0.2.3...HEAD
+[Unreleased]: https://github.com/Q8Xbox/Rust-Partition-Manager/compare/v0.2.4...HEAD
+[0.2.4]: https://github.com/Q8Xbox/Rust-Partition-Manager/compare/v0.2.3...v0.2.4
 [0.2.3]: https://github.com/Q8Xbox/Rust-Partition-Manager/compare/v0.2.2...v0.2.3
 [0.2.2]: https://github.com/Q8Xbox/Rust-Partition-Manager/releases/tag/v0.2.2

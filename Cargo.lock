@@ -3571,7 +3571,7 @@ dependencies = [
 
 [[package]]
 name = "rpm-app"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "embed-resource",
  "png 0.17.16",
@@ -3586,7 +3586,7 @@ dependencies = [
 
 [[package]]
 name = "rpm-core"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "serde",
  "serde_json",
@@ -3594,7 +3594,7 @@ dependencies = [
 
 [[package]]
 name = "rpm-win"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "rpm-core",
  "serde",
