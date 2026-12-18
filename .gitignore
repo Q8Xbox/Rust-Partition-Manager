@@ -1,0 +1,18 @@
+# Only the source tree is tracked: everything at the top level is ignored
+# unless it is listed below.
+/*
+!/.gitignore
+!/.cargo/
+!/Cargo.toml
+!/Cargo.lock
+!/README.md
+!/LICENSE
+!/crates/
+!/docs/
+!/tools/
+
+# Build output
+**/target/
+
+# Local notes, not part of the published project
+/docs/analysis-ar.md

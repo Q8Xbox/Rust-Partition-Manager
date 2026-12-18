@@ -1,0 +1,11 @@
+[package]
+name = "rpm-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# The disk model, the operation planner and the update feed: pure Rust, no Windows calls,
+# so every rule that protects a disk is covered by unit tests.
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true

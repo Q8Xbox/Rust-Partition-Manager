@@ -1,0 +1,24 @@
+# .htaccess of https://apps.fsworx.com/rpm/ (copy kept here; the live one is on the server).
+# Only RustPartitionManager.exe is stored. Installed copies download the file latest.json names,
+# rpm-<version>.exe, so every such name is served from it; latest.json's SHA-256 decides whether it
+# is the right one.
+RewriteEngine On
+# a RewriteEngine here replaces the site's own rules, so its HTTPS redirect is repeated
+RewriteCond %{HTTPS} !=on
+RewriteRule ^ https://apps.fsworx.com%{REQUEST_URI} [L,R=301]
+RewriteCond %{HTTP_HOST} ^www\.apps\.fsworx\.com$ [NC]
+RewriteRule ^ https://apps.fsworx.com%{REQUEST_URI} [L,R=301]
+RewriteRule ^rpm-[0-9]+\.[0-9]+\.[0-9]+\.exe$ RustPartitionManager.exe [L]
+
+<IfModule mod_headers.c>
+  <FilesMatch "^latest\.json(\.sig)?$">
+    Header set Cache-Control "no-cache, must-revalidate"
+  </FilesMatch>
+  <FilesMatch "\.exe$">
+    Header set Cache-Control "no-cache"
+  </FilesMatch>
+</IfModule>
+AddType application/json;charset=utf-8 .json
+AddType text/plain;charset=us-ascii .sig
+AddType application/octet-stream .exe
+Options -Indexes

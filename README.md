@@ -1,0 +1,216 @@
+<div align="center">
+
+<img src="crates/rpm-app/assets/app-256.png" width="96" alt="Rust Partition Manager icon">
+
+# Rust Partition Manager
+
+**A disk and partition manager for Windows, written in Rust.**
+Plan every change, review it, then apply it in one step.
+
+![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011%20x64-0078D4)
+![Language](https://img.shields.io/badge/made%20with-Rust-B7410E)
+![UI](https://img.shields.io/badge/UI-Slint-2379F4)
+![Version](https://img.shields.io/badge/version-0.2.2-2E7D32)
+[![License: MIT](https://img.shields.io/badge/license-MIT-yellow)](LICENSE)
+
+**[Download the latest version](https://apps.fsworx.com/rpm/RustPartitionManager.exe)** · single signed `.exe`, about 12 MB, no installer
+
+English · [العربية](#نبذة-بالعربية)
+
+<br>
+
+<img src="docs/screenshots/disks.png" width="860" alt="The disks and partitions map">
+
+</div>
+
+---
+
+## Overview
+
+Rust Partition Manager shows every disk and partition on a clear map and lets you change them
+safely. Nothing happens straight away: each change goes into a **plan**. The whole plan is
+simulated before anything touches a disk, checked again against the disks as they are at the
+moment you apply it, and then run in a single elevated step.
+
+Most operations go through Windows' own Storage API, so Windows validates them. The few
+operations Windows does not offer (moving, copying, cloning and recovering partitions) are done by
+a built-in raw copy engine. It works through the disk devices Windows already exposes to
+administrators, so **no kernel driver is installed**.
+
+The interface is in English by default, with a complete right-to-left Arabic interface one click
+away. Light and dark themes follow the system.
+
+## Screenshots
+
+| Review the plan before anything is written | Find and bring back deleted partitions |
+|---|---|
+| <img src="docs/screenshots/review-plan.png" alt="Reviewing the planned changes"> | <img src="docs/screenshots/lost-partitions.png" alt="Lost partition search"> |
+| **Clone a whole disk** | **Full right-to-left Arabic interface** |
+| <img src="docs/screenshots/clone-disk.png" alt="Cloning a disk"> | <img src="docs/screenshots/arabic.png" alt="The Arabic interface"> |
+
+## Features
+
+### Partitions
+- Create, delete, format, resize (shrink or extend), split
+- Change the drive letter or label, hide and show
+- **Move** a partition along its disk, **copy** it to unallocated space on any disk, **merge** two neighbouring partitions
+- Check and repair (`Repair-Volume`), convert FAT32 to NTFS without data loss, wipe free space
+
+### Disks
+- Initialize an empty disk
+- **Clone** a whole disk onto another
+- Convert between **MBR and GPT without erasing files** (the system disk through Windows' `mbr2gpt`)
+- **Find and bring back deleted partitions**: quick or deep search for NTFS, exFAT and FAT32 boot sectors in unallocated space
+- Repair the Windows boot files (`bcdboot`)
+
+### Insight
+- Disk health as Windows reports it: status, temperature, wear, power-on hours, errors
+- Space analysis: the largest folders and files on a drive
+- Surface test: reads every sector and maps any unreadable areas
+- Windows 11 readiness check (TPM, Secure Boot, CPU, memory)
+- A history of everything applied, with its result
+
+## Safety model
+
+| Safeguard | What it means |
+|---|---|
+| **Plan, then apply** | Changes wait in a tray. Review them, remove any, or discard them all. |
+| **Full simulation** | Every operation is checked against the disks as the plan has left them, before anything is written. |
+| **Re-checked at apply time** | Disks are re-read just before the plan runs. If anything changed since a step was added, the whole plan is refused before a byte is written. |
+| **Least privilege** | Reading needs no administrator rights. Windows asks once, when you apply, for a short-lived helper process. |
+| **Protected partitions** | The running Windows volume, EFI, MSR and dynamic (LDM) disks are guarded. Shrinking never goes below the space in use plus a margin, and also respects the limit Windows reports. |
+| **Raw engine discipline** | Data is copied first and the partition table is written last; if writing the table fails, the old one is restored. Volumes being changed are locked and dismounted, and volumes in use are read from a VSS snapshot. On NTFS only used clusters are copied. A move whose old and new places overlap is copied in the safe direction. |
+
+> **Note:** A power cut in the middle of a move whose old and new places overlap can damage the
+> partition being moved. Keep backups of important data, and try raw operations (move, copy,
+> clone, recover) on a virtual disk (VHDX) first.
+
+### Not supported, by design
+- Moving the running Windows partition (it needs Windows stopped, e.g. WinPE)
+- Resizing FAT, exFAT or Ext file systems (Windows cannot, and doing it by hand risks data)
+- Building WinPE boot media (needs the Windows ADK)
+- Move, copy and recover on disks that contain an MBR extended partition
+
+## Requirements
+
+- Windows 10 or 11, 64-bit
+- Administrator approval when applying changes (reading needs none)
+
+## Install and update
+
+Download **[RustPartitionManager.exe](https://apps.fsworx.com/rpm/RustPartitionManager.exe)** and
+run it: it is a single self-contained file. This link always serves the newest version.
+
+The app checks for updates once a day; this can be turned off in **About**, and you can also check
+there yourself. Updates are verified before they are installed:
+
+- `latest.json` must carry a valid RSA-SHA256 signature from the developer's certificate, whose
+  public half is built into the app (`crates/rpm-app/assets/codesign.cer`). A compromised server
+  alone cannot push a fake release.
+- The downloaded file must match the size and SHA-256 listed in that manifest.
+- Nothing else is sent: no telemetry, no crash reports.
+
+Settings and history live in `%LOCALAPPDATA%\RustPartitionManager`.
+
+## Build from source
+
+Requires the Rust toolchain (stable, MSVC target) on Windows.
+
+```powershell
+git clone https://github.com/Q8Xbox/Rust-Partition-Manager.git
+cd Rust-Partition-Manager
+cargo test --workspace
+cargo build --release -p rpm-app        # target\release\rpm.exe
+```
+
+The C runtime is linked statically (`.cargo/config.toml`), so the binary runs on a clean Windows
+installation.
+
+### Command line
+
+```text
+rpm list                    disks and partitions as JSON
+rpm plan <file.json>        validate a plan without running it
+rpm update verify <dir>     check a release folder exactly as the app does before installing
+rpm version
+```
+
+The app starts its elevated helpers itself; each reports progress in a JSON file the window reads:
+
+```text
+rpm --apply <encoded plan> <result.json>         apply a plan (progress in result.progress.json)
+rpm --surface <disk> <report.json>               surface test
+rpm --recover <disk> quick|deep <report.json>    search for lost partitions
+```
+
+Interface screenshots without opening a window:
+`cargo build -p rpm-app --features shots`, then `rpm --shots <folder> [en]`.
+
+## Project layout
+
+| Crate | Role |
+|---|---|
+| [`crates/rpm-core`](crates/rpm-core) | The model (disk, partition, volume), free-space layout, operation rules and simulation (`ops.rs`), PowerShell scripts, partition-type tables, boot-sector parsing, update manifest. No Windows calls; fully tested on in-memory disks. |
+| [`crates/rpm-win`](crates/rpm-win) | Windows side: reading disks via IOCTL without elevation, running PowerShell, health, elevation, the raw copy engine (`raw.rs`), lost-partition search (`recover.rs`), surface test, signed downloads (WinHTTP and CNG). |
+| [`crates/rpm-app`](crates/rpm-app) | The Slint interface (`ui/app.slint`), the plan, the elevated helpers, history, updates and the command line. |
+
+Adding a feature usually touches three places:
+1. the rule in `rpm-core/src/ops.rs`;
+2. how it runs, in `rpm-core/src/script.rs` (Windows commands) or `rpm-win/src/raw.rs` (raw writes);
+3. its dialog in `rpm-app`.
+
+Every user-facing string is written in both languages where it is used, with `l!("عربي", "English")`.
+
+## Releasing
+
+1. Bump `version` in `Cargo.toml` (`[workspace.package]`).
+2. Write the notes in `tools/release/notes.txt` (Arabic) and `notes-en.txt` (English).
+3. Run `powershell -ExecutionPolicy Bypass -File tools\release\publish.ps1`. It builds, Authenticode-signs and timestamps the exe, writes and signs `latest.json`, and checks the result with the app itself.
+4. Add `-Upload -Server <user@host> -Key <ssh key> -RemoteDir <folder served as /rpm/>` to publish it.
+
+The signing key stays non-exportable in the Windows certificate store and never enters the
+repository.
+
+## Author
+
+Developed by **Fahad Saad Aldhafeeri** (أ. فهد سعد الظفيري)
+Instagram: [@fahadsaldaferi](https://www.instagram.com/fahadsaldaferi/)
+
+## License
+
+Released under the [MIT License](LICENSE). Copyright © 2026 Fahad Saad Aldhafeeri.
+
+The bundled IBM Plex Sans Arabic fonts are licensed under the SIL Open Font License 1.1
+([`OFL.txt`](crates/rpm-app/ui/fonts/OFL.txt)).
+
+---
+
+<div dir="rtl">
+
+## نبذة بالعربية
+
+**مدير الأقسام** برنامج لإدارة أقراص Windows وأقسامها، مكتوب بلغة Rust بواجهة Slint. واجهته إنجليزية افتراضيًا، ويمكن تحويلها إلى العربية الكاملة من اليمين إلى اليسار بزر واحد، ويُحفظ الاختيار.
+
+- **إدارة الأقسام:**
+  - إنشاء الأقسام وحذفها وتنسيقها وتغيير حجمها وتقسيمها.
+  - نقلها ونسخها ودمجها.
+  - تغيير الحرف والاسم، والإخفاء والإظهار.
+- **الأقراص:**
+  - استنساخ قرص كامل.
+  - التحويل بين MBR و GPT دون مسح الملفات.
+  - البحث عن الأقسام المحذوفة واستعادتها.
+  - إصلاح ملفات الإقلاع.
+- **الفحص والمعلومات:**
+  - صحة الأقراص، وتحليل المساحة، وفحص سطح القرص.
+  - فحص التوافق مع Windows 11.
+- **الأمان:**
+  - كل تغيير يدخل خطة تُراجع وتُحاكى قبل التنفيذ، ويُعاد التحقق منها لحظة التطبيق.
+  - إذن المسؤول يُطلب مرة واحدة عند التطبيق فقط.
+  - لا يُثبَّت أي برنامج تشغيل نواة.
+- **التحديث:** موقّع، ويرفض البرنامج أي إصدار لا يحمل توقيع المطوّر.
+
+**التحميل:** [RustPartitionManager.exe](https://apps.fsworx.com/rpm/RustPartitionManager.exe). ملف واحد بلا تثبيت، والرابط يعطي أحدث إصدار دائمًا.
+
+تطوير **أ. فهد سعد الظفيري** · إنستغرام [@fahadsaldaferi](https://www.instagram.com/fahadsaldaferi/) · الترخيص: [MIT](LICENSE)
+
+</div>

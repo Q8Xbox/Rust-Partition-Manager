@@ -1,0 +1,338 @@
+//! How disks, partitions, operations and refusals are worded, in both languages.
+
+use rpm_core::model::*;
+use rpm_core::ops::{Op, OpError};
+
+/// Left-to-right run inside Arabic text (Unicode isolate), so "C:" or "NTFS" keep their order.
+pub fn ltr(s: &str) -> String {
+    format!("\u{2066}{s}\u{2069}")
+}
+
+/// A name that may be Arabic or Latin (a volume label, a disk model): it takes its own direction.
+pub fn fsi(s: &str) -> String {
+    format!("\u{2068}{s}\u{2069}")
+}
+
+pub fn size(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["بايت", "كيلوبايت", "ميغابايت", "غيغابايت", "تيرابايت"];
+    const UNITS_EN: [&str; 5] = ["bytes", "KB", "MB", "GB", "TB"];
+    let units = if crate::lang::en() { UNITS_EN } else { UNITS };
+    let mut v = bytes as f64;
+    let mut i = 0;
+    while v >= 1024.0 && i < units.len() - 1 {
+        v /= 1024.0;
+        i += 1;
+    }
+    if i == 0 || v >= 100.0 { format!("{v:.0} {}", units[i]) } else { format!("{v:.1} {}", units[i]) }
+}
+
+/// Short size for the disk map, always with Latin units (it sits in a narrow segment).
+pub fn size_short(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut v = bytes as f64;
+    let mut i = 0;
+    while v >= 1024.0 && i < UNITS.len() - 1 {
+        v /= 1024.0;
+        i += 1;
+    }
+    if i == 0 || v >= 100.0 { format!("{v:.0} {}", UNITS[i]) } else { format!("{v:.1} {}", UNITS[i]) }
+}
+
+pub fn ops_count(n: usize) -> String {
+    crate::lang::count(n, ["عملية واحدة", "عمليتان", "عمليات", "عملية"], ["operation", "operations"])
+}
+
+pub fn disks_count(n: usize) -> String {
+    crate::lang::count(n, ["قرص واحد", "قرصان", "أقراص", "قرصًا"], ["disk", "disks"])
+}
+
+pub fn kind_name(k: Kind) -> &'static str {
+    match k {
+        Kind::Efi => l!("قسم إقلاع EFI", "EFI system partition"),
+        Kind::Msr => l!("قسم Microsoft المحجوز", "Microsoft reserved partition"),
+        Kind::Recovery => l!("قسم الاسترداد", "Recovery partition"),
+        Kind::Basic => l!("قسم بيانات", "Data partition"),
+        Kind::Linux => l!("قسم Linux", "Linux partition"),
+        Kind::LinuxSwap => l!("قسم تبديل Linux", "Linux swap"),
+        Kind::Extended => l!("قسم ممتد", "Extended partition"),
+        Kind::Ldm => l!("قسم قرص ديناميكي", "Dynamic disk partition"),
+        Kind::Other => l!("قسم غير معروف", "Unknown partition"),
+    }
+}
+
+pub fn bus_name(b: Bus) -> &'static str {
+    match b {
+        Bus::Nvme => "NVMe",
+        Bus::Sata => "SATA",
+        Bus::Usb => "USB",
+        Bus::Sas => "SAS",
+        Bus::Scsi => "SCSI",
+        Bus::Raid => "RAID",
+        Bus::Virtual => l!("افتراضي", "Virtual"),
+        Bus::Sd => l!("بطاقة SD", "SD card"),
+        Bus::Other => l!("أخرى", "Other"),
+    }
+}
+
+pub fn style_name(s: Style) -> &'static str {
+    match s {
+        Style::Gpt => "GPT",
+        Style::Mbr => "MBR",
+        Style::Raw => l!("غير مهيأ", "Not initialized"),
+    }
+}
+
+/// "C: Windows", "D: نسخ احتياطي", "قسم الاسترداد" — what the user calls a partition.
+pub fn part_name(p: &Partition) -> String {
+    let label = p.volume.as_ref().map(|v| v.label.trim().to_string()).unwrap_or_default();
+    let letter = p.letter().map(|l| ltr(&format!("{l}:")));
+    match (letter, label.is_empty()) {
+        (Some(l), false) => format!("{l} {}", fsi(&label)),
+        (Some(l), true) => {
+            if p.is_windows() {
+                format!("{l} Windows")
+            } else {
+                format!("{l} {}", l!("قرص محلي", "Local disk"))
+            }
+        }
+        (None, false) if p.kind == Kind::Basic => fsi(&label),
+        _ => kind_name(p.kind).to_string(),
+    }
+}
+
+pub fn disk_title(d: &Disk) -> String {
+    let model = if d.model.is_empty() { l!("قرص", "Disk").to_string() } else { fsi(&d.model) };
+    lf!("القرص {} · {}", "Disk {} · {}", d.number, model)
+}
+
+pub fn op_title(disks: &[Disk], op: &Op) -> String {
+    let name = |disk: u32, offset: u64| {
+        disks
+            .iter()
+            .find(|d| d.number == disk)
+            .and_then(|d| d.by_offset(offset))
+            .map(part_name)
+            .unwrap_or_else(|| l!("قسم", "a partition").to_string())
+    };
+    match op {
+        Op::Initialize { disk } => lf!("تهيئة القرص {} بجدول GPT", "Initialize disk {} as GPT", disk),
+        Op::ConvertStyle { disk, style } => lf!("تحويل القرص {} إلى {}", "Convert disk {} to {}", disk, ltr(style_name(*style))),
+        Op::Create { size: s, fs, letter, label, .. } => {
+            let mut t = lf!("إنشاء قسم {} بنظام {}", "Create a {} {} partition", size(*s), ltr(fs.ps_name()));
+            if let Some(l) = letter {
+                t.push_str(&lf!(" بالحرف {}", " as {}", ltr(&format!("{l}:"))));
+            }
+            if !label.is_empty() {
+                t.push_str(&lf!(" باسم «{}»", " named “{}”", fsi(label)));
+            }
+            t
+        }
+        Op::Delete { at } => lf!("حذف {}", "Delete {}", name(at.disk, at.offset)),
+        Op::Format { at, fs, full: false, .. } => lf!("تنسيق {} بنظام {}", "Format {} as {}", name(at.disk, at.offset), ltr(fs.ps_name())),
+        Op::Format { at, fs, full: true, .. } => {
+            lf!("تنسيق {} بنظام {} مع مسح كامل", "Format {} as {} and erase every sector", name(at.disk, at.offset), ltr(fs.ps_name()))
+        }
+        Op::Resize { at, new_size } => {
+            if *new_size < at.size {
+                lf!("تقليص {} من {} إلى {}", "Shrink {} from {} to {}", name(at.disk, at.offset), size(at.size), size(*new_size))
+            } else {
+                lf!("توسيع {} من {} إلى {}", "Extend {} from {} to {}", name(at.disk, at.offset), size(at.size), size(*new_size))
+            }
+        }
+        Op::SetLetter { at, letter: Some(l) } => lf!("إعطاء {} الحرف {}", "Give {} the letter {}", name(at.disk, at.offset), ltr(&format!("{l}:"))),
+        Op::SetLetter { at, letter: None } => lf!("إزالة حرف {}", "Remove the letter of {}", name(at.disk, at.offset)),
+        Op::SetLabel { at, label } if label.is_empty() => lf!("إزالة اسم {}", "Clear the name of {}", name(at.disk, at.offset)),
+        Op::SetLabel { at, label } => lf!("تسمية {} باسم «{}»", "Rename {} to “{}”", name(at.disk, at.offset), fsi(label)),
+        Op::ConvertNtfs { at } => lf!("تحويل {} من FAT32 إلى NTFS", "Convert {} from FAT32 to NTFS", name(at.disk, at.offset)),
+        Op::Check { at } => lf!("فحص {} وإصلاح أخطائه", "Check {} and repair errors", name(at.disk, at.offset)),
+        Op::WipeFree { at } => lf!("مسح المساحة الفارغة في {}", "Wipe the free space on {}", name(at.disk, at.offset)),
+        Op::SetHidden { at, hidden: true, .. } => lf!("إخفاء {}", "Hide {}", name(at.disk, at.offset)),
+        Op::SetHidden { at, hidden: false, letter: Some(l) } => lf!("إظهار {} بالحرف {}", "Show {} as {}", name(at.disk, at.offset), ltr(&format!("{l}:"))),
+        Op::SetHidden { at, hidden: false, letter: None } => lf!("إظهار {}", "Show {}", name(at.disk, at.offset)),
+        Op::Move { at, new_offset } => {
+            if *new_offset < at.offset {
+                lf!("نقل {} {} نحو بداية القرص", "Move {} {} towards the start of the disk", name(at.disk, at.offset), size(at.offset - new_offset))
+            } else {
+                lf!("نقل {} {} نحو نهاية القرص", "Move {} {} towards the end of the disk", name(at.disk, at.offset), size(new_offset - at.offset))
+            }
+        }
+        Op::Copy { at, disk, letter, .. } => {
+            let mut t = lf!("نسخ {} إلى القرص {}", "Copy {} to disk {}", name(at.disk, at.offset), disk);
+            if let Some(l) = letter {
+                t.push_str(&lf!(" بالحرف {}", " as {}", ltr(&format!("{l}:"))));
+            }
+            t
+        }
+        Op::CloneDisk { src, dst } => lf!("استنساخ القرص {} إلى القرص {}", "Clone disk {} onto disk {}", src, dst),
+        Op::Recover { size: s, fs, letter, .. } => {
+            let mut t = lf!("استعادة قسم مفقود {} بنظام {}", "Recover a lost {} {} partition", size(*s), ltr(fs.ps_name()));
+            if let Some(l) = letter {
+                t.push_str(&lf!(" بالحرف {}", " as {}", ltr(&format!("{l}:"))));
+            }
+            t
+        }
+        Op::Merge { keep, gone, .. } => lf!("دمج {} في {}", "Merge {} into {}", name(gone.disk, gone.offset), name(keep.disk, keep.offset)),
+        Op::RepairBoot => l!("إصلاح ملفات إقلاع Windows", "Repair Windows' boot files").into(),
+    }
+}
+
+/// What an operation means for the data, shown under it in the review.
+pub fn op_note(op: &Op) -> &'static str {
+    match op {
+        Op::Initialize { .. } => l!("يكتب جدول أقسام جديدًا على قرص فارغ.", "Writes a new partition table on an empty disk."),
+        Op::ConvertStyle { .. } => l!(
+            "تبقى الأقسام وملفاتها في أماكنها، ويُكتب جدول الأقسام وحده من جديد.",
+            "Partitions and their files stay where they are; only the partition table is written again."
+        ),
+        Op::Create { .. } => l!("يُنشأ في مساحة غير مخصصة، ولا يمسّ الأقسام الأخرى.", "Made in unallocated space; other partitions are not touched."),
+        Op::Delete { .. } => l!("تُحذف كل ملفات هذا القسم نهائيًا.", "Every file on this partition is permanently deleted."),
+        Op::Format { full: true, .. } => l!(
+            "يُكتب فوق كل قطاع، فلا يمكن استرجاع أي ملف قديم بأي برنامج. يستغرق وقتًا طويلًا على الأقسام الكبيرة.",
+            "Every sector is overwritten, so no old file can be recovered by any tool. Takes a long time on large partitions."
+        ),
+        Op::Format { .. } => l!("تُمسح كل ملفات هذا القسم نهائيًا.", "Every file on this partition is permanently erased."),
+        Op::Resize { at, new_size } if *new_size < at.size => {
+            l!("تبقى الملفات كما هي، وتصير المساحة المحررة غير مخصصة.", "Files stay as they are; the freed space becomes unallocated.")
+        }
+        Op::Resize { .. } => l!("تبقى الملفات كما هي، ويأخذ القسم المساحة غير المخصصة بعده.", "Files stay as they are; the partition takes the unallocated space after it."),
+        Op::SetLetter { .. } => l!("البرامج التي تشير إلى الحرف القديم قد تحتاج إلى ضبط.", "Programs that point to the old letter may need updating."),
+        Op::SetLabel { .. } => l!("يتغير الاسم الظاهر في المستكشف فقط.", "Only the name shown in File Explorer changes."),
+        Op::ConvertNtfs { .. } => l!("تبقى الملفات كما هي. لا يرجع إلى FAT32 إلا بالتنسيق.", "Files stay as they are. Going back to FAT32 takes a format."),
+        Op::Check { .. } => l!(
+            "يُفحص نظام الملفات وتُصلح أخطاؤه. قد يُفصل القسم لحظات أثناء الإصلاح، وقسم Windows يُصلح عند إعادة التشغيل.",
+            "The file system is checked and repaired. The partition may go offline for a moment; the Windows partition is repaired at the next restart."
+        ),
+        Op::WipeFree { .. } => l!(
+            "تبقى الملفات، ويُكتب فوق المساحة الفارغة فلا تُسترجع الملفات المحذوفة. قد يستغرق ساعات.",
+            "Files stay; the free space is overwritten so deleted files can't be recovered. May take hours."
+        ),
+        Op::SetHidden { hidden: true, .. } => l!("يختفي من المستكشف ويفقد حرفه، وتبقى ملفاته سليمة.", "It disappears from File Explorer and loses its letter; its files stay intact."),
+        Op::SetHidden { .. } => l!("يظهر في المستكشف من جديد.", "It shows in File Explorer again."),
+        Op::Move { .. } => l!(
+            "تنتقل البيانات قطاعًا قطاعًا ثم يتغير موضع القسم في الجدول. لا تُطفئ الجهاز أثناء النقل: انقطاع الكهرباء في منتصفه قد يُتلف القسم.",
+            "The data move sector by sector, then the table points to the new place. Don't turn the PC off meanwhile: a power cut midway can damage the partition."
+        ),
+        Op::Copy { .. } => l!(
+            "يبقى الأصل كما هو، وتُكتب نسخة منه في المساحة غير المخصصة. القسم المستعمل يُنسخ من لقطة ثابتة له.",
+            "The original stays as it is; a copy is written to the unallocated space. A partition in use is copied from a frozen snapshot of it."
+        ),
+        Op::CloneDisk { .. } => l!(
+            "تُحذف كل أقسام القرص الهدف وملفاته، ويصير نسخة من القرص المصدر.",
+            "Every partition and file on the target disk is deleted; it becomes a copy of the source disk."
+        ),
+        Op::Recover { .. } => l!(
+            "يُكتب مدخل القسم في الجدول من جديد فوق بياناته التي بقيت، ولا يُمسح شيء.",
+            "The partition's entry is written back over the data that remained; nothing is erased."
+        ),
+        Op::Merge { .. } => l!(
+            "تُنسخ ملفات القسم الثاني إلى مجلد في الأول، ثم يُحذف ويتوسع الأول مكانه. لا يُحذف شيء إن تعذّر نسخ أي ملف.",
+            "The second partition's files are copied into a folder on the first; then it is deleted and the first grows over it. Nothing is deleted if any file fails to copy."
+        ),
+        Op::RepairBoot => l!(
+            "يكتب Windows ملفات الإقلاع وقائمته من جديد في قسم الإقلاع، من نسخة Windows العاملة.",
+            "Windows writes its boot files and boot menu again to the boot partition, from the running Windows."
+        ),
+    }
+}
+
+/// Why the planner refused, in plain words.
+pub fn op_error(e: &OpError) -> String {
+    match e {
+        OpError::NoDisk => l!("لم يعد هذا القرص موجودًا. حدّث القائمة.", "This disk is no longer there. Refresh the list.").into(),
+        OpError::NoPartition | OpError::Changed => {
+            l!("تغيّر القرص منذ قراءته. حدّث القائمة ثم أعد المحاولة.", "The disk changed since it was read. Refresh, then try again.").into()
+        }
+        OpError::Dynamic => l!("قرص ديناميكي: يعرضه البرنامج ولا يعدّله.", "Dynamic disk: the app shows it but doesn't change it.").into(),
+        OpError::NotRaw => l!("القرص مهيأ بالفعل.", "The disk is already initialized.").into(),
+        OpError::WindowsVolume => l!("يعمل Windows من هذا القسم، فلا يُحذف ولا يُنسَّق ولا يتغير حرفه.", "Windows runs from this partition: it can't be deleted, formatted or re-lettered.").into(),
+        OpError::Protected(k) => lf!("{} يحتاجه Windows للإقلاع أو الاسترداد، فيحميه البرنامج.", "The {} is needed to start or recover Windows, so it's protected.", kind_name(*k)),
+        OpError::NoVolume => l!("لا يحمل هذا القسم وحدة تخزين يمكن تسميتها.", "This partition has no volume to name.").into(),
+        OpError::ResizeFs => l!("يغيّر Windows حجم أقسام NTFS وReFS فقط.", "Windows resizes NTFS and ReFS partitions only.").into(),
+        OpError::TooSmall => l!("الحجم أصغر من المسموح: الملفات تحتاج إلى هذه المساحة.", "That's smaller than allowed: the files need this space.").into(),
+        OpError::TooLarge => l!("لا توجد مساحة غير مخصصة بعد القسم تكفي لهذا الحجم.", "There isn't enough unallocated space after the partition.").into(),
+        OpError::NoRoom => l!("لا يتسع المكان المختار لهذا الحجم.", "The chosen space can't hold that size.").into(),
+        OpError::MbrFull => l!("جدول MBR يتسع لأربعة أقسام أساسية فقط.", "An MBR table holds only four primary partitions.").into(),
+        OpError::LetterTaken(c) => lf!("الحرف {} مستخدم.", "The letter {} is in use.", ltr(&format!("{c}:"))),
+        OpError::BadLetter => l!("اختر حرفًا من D إلى Z.", "Choose a letter from D to Z.").into(),
+        OpError::BadLabel => l!("الاسم يحتوي على رموز لا يقبلها Windows، مثل : أو ؟ أو *.", "The name contains characters Windows doesn't accept, like : ? or *.").into(),
+        OpError::LabelTooLong(n) => lf!("الاسم أطول من {} حرفًا لهذا النظام.", "The name is longer than {} characters for this file system.", n),
+        OpError::FsTooLarge(fs) => lf!("لا يُنسّق Windows قسمًا بنظام {} أكبر من 32 غيغابايت.", "Windows can't format a {} partition larger than 32 GB.", ltr(fs.ps_name())),
+        OpError::NotAligned => l!("الحجم يجب أن يكون بالميغابايت الكاملة.", "The size must be whole megabytes.").into(),
+        OpError::Nothing => l!("لا يوجد تغيير.", "Nothing would change.").into(),
+        OpError::NotEmpty => l!("على القرص أقسام. احذفها أولًا لتغيير نوع الجدول.", "The disk has partitions. Delete them first to change its table type.").into(),
+        OpError::SystemDisk => l!("Windows يعمل من هذا القرص، فلا يتغير نوع جدوله.", "Windows runs from this disk, so its table type can't change.").into(),
+        OpError::Raw => l!("القرص غير مهيأ بعد. هيّئه أولًا.", "The disk isn't initialized yet. Initialize it first.").into(),
+        OpError::MbrTooBig => l!("جدول MBR لا يستعمل أكثر من 2 تيرابايت، والقرص أكبر من ذلك.", "An MBR table can't use more than 2 TB, and this disk is larger.").into(),
+        OpError::NotFat => l!("يتحول إلى NTFS ما كان بنظام FAT32 فقط.", "Only FAT32 converts to NTFS.").into(),
+        OpError::NeedsLetter => l!("أعطِ القسم حرفًا أولًا: هذه الأداة تعمل عبر حرف القرص.", "Give the partition a letter first: this tool works through the drive letter.").into(),
+        OpError::CheckFs => l!("يفحص Windows أنظمة NTFS وFAT32 وexFAT فقط (ReFS يصلح نفسه).", "Windows checks NTFS, FAT32 and exFAT only (ReFS repairs itself).").into(),
+        OpError::Hidden => l!("القسم مخفي. أظهره أولًا.", "The partition is hidden. Show it first.").into(),
+        OpError::NoSplit => l!("لا مساحة فارغة تكفي لقسم جديد: الملفات تملأ القسم تقريبًا.", "Not enough free space for a new partition: the files nearly fill it.").into(),
+        OpError::Logical => l!("الأقسام المنطقية داخل قسم ممتد تبقى كما هي.", "Logical partitions inside an extended partition are left as they are.").into(),
+        OpError::SameDisk => l!("اختر قرصًا آخر هدفًا للاستنساخ.", "Choose another disk to clone onto.").into(),
+        OpError::DiskTooSmall(n) => lf!("القرص الهدف أصغر من اللازم: يحتاج إلى {} على الأقل.", "The target disk is too small: it needs at least {}.", size(*n)),
+        OpError::NoType(k) => lf!("لا مقابل لنوع «{}» في الجدول الآخر.", "The other table type has no equivalent for “{}”.", kind_name(*k)),
+        OpError::NotNext => l!("لا قسم بعده مباشرة ليُدمج فيه.", "There's no partition right after it to merge.").into(),
+        OpError::NoSpaceForFiles(n) => lf!(
+            "لا تتسع المساحة الفارغة فيه لملفات القسم الآخر: يحتاج إلى {} فارغة.",
+            "Its free space can't hold the other partition's files: it needs {} free.",
+            size(*n)
+        ),
+        OpError::BadFolder => l!("اسم المجلد فارغ أو فيه رموز لا يقبلها Windows.", "The folder name is empty or has characters Windows doesn't accept.").into(),
+    }
+}
+
+/// What a completed operation reported (see rpm-core's scripts), in words; empty when nothing.
+pub fn op_result(op: &Op, note: &str) -> String {
+    match (op, note) {
+        (Op::Check { .. }, "clean") => l!("لا أخطاء في نظام الملفات.", "No file system errors.").into(),
+        (Op::Check { .. }, "fixed") => l!("وُجدت أخطاء وأُصلحت.", "Errors were found and repaired.").into(),
+        (Op::Check { .. }, "scheduled") => l!(
+            "وُجدت أخطاء، وتُصلح عند إعادة تشغيل الجهاز القادمة.",
+            "Errors were found; they will be repaired when the PC next restarts."
+        )
+        .into(),
+        (Op::Check { .. }, n) if n.starts_with("fixed:") => lf!("انتهى الإصلاح: {}", "Repair finished: {}", ltr(&n[6..])),
+        (Op::ConvertStyle { .. }, "firmware") => l!(
+            "صار قرص النظام GPT. اضبط البرنامج الثابت (BIOS) على UEFI قبل الإقلاع القادم، وإلا لن يبدأ Windows.",
+            "The system disk is now GPT. Switch the firmware (BIOS) to UEFI before the next start, or Windows won't start."
+        )
+        .into(),
+        (Op::CloneDisk { .. }, "clone-boot") => l!(
+            "النسخة تحمل هوية القرص الأصلي فيبقيها Windows غير متصلة ما دام القرصان موصولين. للإقلاع منها افصل القرص القديم في المرة الأولى.",
+            "The copy carries the original disk's identity, so Windows keeps it offline while both are connected. To start from it, disconnect the old disk the first time."
+        )
+        .into(),
+        (Op::Move { .. }, "winre") => l!(
+            "نُقل القسم، لكن Windows لم يُعد تسجيل بيئة الاسترداد. شغّل «reagentc /enable» بصلاحية المسؤول.",
+            "The partition moved, but Windows didn't register its recovery tools again. Run “reagentc /enable” as administrator."
+        )
+        .into(),
+        (Op::RepairBoot, "boot") => l!("كُتبت ملفات الإقلاع من جديد.", "The boot files were written again.").into(),
+        _ => String::new(),
+    }
+}
+
+pub fn ago(unix: u64) -> String {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(unix);
+    let s = now.saturating_sub(unix);
+    match s {
+        0..60 => l!("الآن", "just now").into(),
+        60..3600 => lf!("قبل {}", "{} ago", crate::lang::count((s / 60) as usize, ["دقيقة", "دقيقتين", "دقائق", "دقيقة"], ["minute", "minutes"])),
+        3600..86400 => lf!("قبل {}", "{} ago", crate::lang::count((s / 3600) as usize, ["ساعة", "ساعتين", "ساعات", "ساعة"], ["hour", "hours"])),
+        86400..172800 => l!("أمس", "yesterday").into(),
+        _ => lf!("قبل {}", "{} ago", crate::lang::count((s / 86400) as usize, ["يوم", "يومين", "أيام", "يومًا"], ["day", "days"])),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sizes_read_naturally() {
+        assert_eq!(size_short(512 * MIB), "512 MB");
+        assert_eq!(size_short(1536 * MIB), "1.5 GB");
+        assert_eq!(size(2 * TIB), "2.0 تيرابايت");
+    }
+}

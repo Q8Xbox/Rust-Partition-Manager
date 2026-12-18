@@ -1,0 +1,32 @@
+[workspace]
+resolver = "3"
+members = ["crates/rpm-core", "crates/rpm-win", "crates/rpm-app"]
+
+[workspace.package]
+version = "0.2.2"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+rpm-core = { path = "crates/rpm-core" }
+rpm-win = { path = "crates/rpm-win" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
+# Size first: the app is mostly waiting for the user or for Windows.
+opt-level = "z"
+
+# What draws every frame stays at full speed, so scrolling and animations stay smooth.
+[profile.release.package.i-slint-renderer-software]
+opt-level = 3
+[profile.release.package.skrifa]
+opt-level = 3
+[profile.release.package.read-fonts]
+opt-level = 3
+[profile.release.package.zeno]
+opt-level = 3

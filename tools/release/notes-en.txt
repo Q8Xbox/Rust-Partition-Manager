@@ -1,0 +1,1 @@
+Version 0.2.2: updates are now signed with the program's own certificate only, so "Check for updates" works as usual again.

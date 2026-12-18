@@ -1,0 +1,26 @@
+[package]
+name = "rpm-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "rpm"
+path = "src/main.rs"
+
+[dependencies]
+rpm-core.workspace = true
+rpm-win.workspace = true
+slint = { version = "1.19", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-software", "accessibility", "unstable-winit-030"] }
+raw-window-handle = "0.6"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+png = { version = "0.17", optional = true }
+
+[features]
+# Developer tool: render screens off-screen to PNG (not in release builds).
+shots = ["dep:png"]
+
+[build-dependencies]
+slint-build = "1.19"
+embed-resource = "3"

@@ -1,0 +1,2202 @@
+// Rust Partition Manager UI. Arabic-first, right-to-left by construction:
+// in every HorizontalLayout the *last* child sits on the right (the start side); for English each
+// row reverses its children with layout-order. Visual language: Windows 11 Fluent, shared with
+// Rust Windows Manager, plus the element this program is about: the disk map, where the start of
+// the disk sits at the start side and every pending change shows in amber until it is applied.
+
+import { ScrollView as StdScrollView, Palette, Spinner, Slider, ComboBox } from "std-widgets.slint";
+import "fonts/IBMPlexSansArabic-Regular.ttf";
+import "fonts/IBMPlexSansArabic-Medium.ttf";
+import "fonts/IBMPlexSansArabic-SemiBold.ttf";
+
+// ------------------------------------------------------------------ language
+
+export global L {
+    in-out property <bool> en: false;
+}
+
+// ------------------------------------------------------------------ tokens
+
+export global Theme {
+    // Set from Rust at start-up: the user's Windows accent and the installed icon font.
+    in-out property <color> accent-light: #005fb8;
+    in-out property <color> accent-dark: #60cdff;
+    in-out property <string> icon-font: "Segoe Fluent Icons";
+
+    out property <bool> dark: Palette.color-scheme == ColorScheme.dark;
+    out property <bool> rtl: !L.en;
+    out property <TextHorizontalAlignment> start: rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
+    out property <TextHorizontalAlignment> end: rtl ? TextHorizontalAlignment.left : TextHorizontalAlignment.right;
+
+    // Surfaces, back to front
+    out property <color> canvas: dark ? #202020 : #f3f3f3;
+    out property <color> layer: dark ? #272727 : #f9f9f9;
+    out property <color> card: dark ? #2d2d2d : #ffffff;
+    out property <color> card-hover: dark ? #323232 : #f7f7f7;
+    out property <color> card-stroke: dark ? #1e1e1e : #e5e5e5;
+    out property <color> subtle: dark ? #ffffff0f : #0000000a;
+    out property <color> subtle-strong: dark ? #ffffff17 : #00000012;
+    out property <color> control: dark ? #ffffff0f : #ffffffb3;
+    out property <color> control-hover: dark ? #ffffff15 : #f9f9f980;
+    out property <color> control-stroke: dark ? #ffffff14 : #0000001a;
+    out property <color> strong-stroke: dark ? #ffffff8b : #00000072;
+    out property <color> track: dark ? #ffffff24 : #0000001a;
+
+    // Text
+    out property <color> ink: dark ? #ffffff : #1a1a1a;
+    out property <color> muted: dark ? #cfcfcf : #5d5d5d;
+    out property <color> faint: dark ? #9d9d9d : #8b8b8b;
+
+    // Meaning (each colour means one thing only)
+    out property <color> accent: dark ? accent-dark : accent-light;          // data / applied
+    out property <color> on-accent: dark ? #000000 : #ffffff;
+    out property <color> accent-wash: dark ? accent-dark.with-alpha(0.14) : accent-light.with-alpha(0.09);
+    out property <color> staged: dark ? #f7b32b : #9d5d00;                    // waiting to be applied
+    out property <color> on-staged: dark ? #000000 : #ffffff;
+    out property <color> staged-wash: dark ? #3b3019 : #fff4ce;
+    out property <color> success: dark ? #6ccb5f : #0f7b0f;
+    out property <color> success-wash: dark ? #393d1b : #dff6dd;
+    out property <color> danger: dark ? #ff99a4 : #c42b1c;                    // error / erases data
+    out property <color> danger-wash: dark ? #442726 : #fde7e9;
+    out property <color> scrim: dark ? #0000008c : #0000004d;
+    out property <color> shadow: dark ? #00000099 : #00000029;
+
+    // The disk map: data partitions in the accent family, Windows' own partitions in slate,
+    // free space as an outline only.
+    out property <color> seg-data: dark ? accent-dark.with-alpha(0.10) : accent-light.with-alpha(0.06);
+    out property <color> seg-used: dark ? accent-dark.with-alpha(0.30) : accent-light.with-alpha(0.20);
+    out property <color> seg-sys: dark ? #34373c : #eceef1;
+    out property <color> seg-sys-bar: dark ? #7d848e : #8e96a1;
+
+    out property <length> fs-caption: 12px;
+    out property <length> fs-body: 14px;
+    out property <length> fs-card: 15px;
+    out property <length> fs-subtitle: 20px;
+    out property <length> fs-title: 28px;
+    out property <length> pad: 36px;
+    out property <duration> quick: 120ms;
+    out property <duration> settle: 260ms;
+}
+
+// ------------------------------------------------------------------ data
+
+// tone: 0 neutral, 1 accent, 2 staged, 3 danger, 4 success
+export struct TagItem { text: string, tone: int }
+export struct InfoLine { label: string, value: string }
+export struct Stat { glyph: string, label: string, value: string, sub: string }
+// tone: 0 data, 1 Windows' own (EFI, MSR, recovery), 2 other, 3 free space
+export struct Seg { key: string, label: string, sub: string, share: float, used: float, tone: int, staged: bool }
+export struct PartRow {
+    key: string,
+    title: string,
+    detail: string,
+    size: string,
+    used: float,          // < 0: no usage bar
+    used-text: string,
+    tone: int,
+    tags: [TagItem],
+    staged-text: string,
+    free: bool,
+    lock-text: string,
+    can-create: bool,
+    can-resize: bool,
+    can-delete: bool,
+    can-format: bool,
+    can-letter: bool,
+    can-label: bool,
+    can-split: bool,
+    can-check: bool,
+    can-convert: bool,
+    can-wipe: bool,
+    can-hide: bool,
+    can-show: bool,
+    can-move: bool,
+    can-copy: bool,
+    can-merge: bool,
+}
+export struct DiskView { key: string, number: int, glyph: string, title: string, sub: string, size: string, tags: [TagItem], segs: [Seg], rows: [PartRow], raw: bool, staged: bool, note: string, can-convert: bool, convert-text: string, can-clone: bool }
+// a lost partition found by the search
+export struct FoundRow { index: int, title: string, sub: string }
+// tone: 0 unknown, 1 healthy, 2 warning, 3 unhealthy
+export struct HealthView { glyph: string, title: string, sub: string, tone: int, status: string, lines: [InfoLine], note: string }
+export struct PlanItem { index: int, title: string, note: string, danger: bool }
+export struct HistItem { title: string, when: string, lines: [TagItem] }
+// a drive (space analysis) or a disk (surface test) to choose
+export struct VolChip { key: string, label: string, sub: string }
+// kind: 0 folder, 1 the folder's own files, 2 smaller folders summed
+export struct SpaceRow { index: int, kind: int, name: string, sub: string, size: string, share: float, can-open: bool }
+export struct SpaceFile { index: int, name: string, folder: string, size: string }
+// state: 0 unknown, 1 meets it, 2 does not, 3 worth a look
+export struct CheckRow { label: string, value: string, state: int }
+// cells: 0 not read yet, 1 read, 2 bad sectors, 3 reading now
+export struct CellRow { cells: [int] }
+
+// ------------------------------------------------------------------ atoms
+
+component Icon inherits Text {
+    font-family: Theme.icon-font;
+    font-size: 16px;
+    color: Theme.ink;
+    horizontal-alignment: center;
+    vertical-alignment: center;
+    accessible-role: none;
+}
+
+global Scrolling {
+    in-out property <length> inset: 0px;
+}
+
+// A fade and a "more below" arrow over a scrolling area (as in Rust Windows Manager).
+component MoreHint inherits Rectangle {
+    in property <length> visible-h;
+    in property <length> viewport-h;
+    in property <length> viewport-y;
+    in property <color> bg: Theme.layer;
+    in property <length> inset;
+    callback page-down();
+    out property <bool> more: root.viewport-h + root.viewport-y > root.visible-h + 6px;
+    out property <bool> above: root.viewport-y < -6px;
+    Rectangle {
+        y: 0;
+        height: 18px;
+        background: @linear-gradient(180deg, root.bg 0%, root.bg.with-alpha(0) 100%);
+        opacity: root.above ? 1 : 0;
+        animate opacity { duration: Theme.quick; }
+    }
+    Rectangle {
+        y: root.height - self.height - root.inset;
+        height: 64px;
+        background: @linear-gradient(180deg, root.bg.with-alpha(0) 0%, root.bg 100%);
+        opacity: root.more ? 1 : 0;
+        animate opacity { duration: Theme.quick; }
+    }
+    if root.more: Rectangle {
+        width: 32px;
+        height: 32px;
+        x: (root.width - self.width) / 2;
+        y: root.height - self.height - 10px - root.inset;
+        border-radius: self.width / 2;
+        background: ta.pressed ? Theme.subtle-strong : ta.has-hover ? Theme.card-hover : Theme.card;
+        border-width: 1px;
+        border-color: Theme.control-stroke;
+        drop-shadow-blur: 8px;
+        drop-shadow-offset-y: 2px;
+        drop-shadow-color: Theme.shadow;
+        accessible-role: button;
+        accessible-label: L.en ? "Show more" : "اعرض المزيد";
+        accessible-action-default => { root.page-down(); }
+        Icon { text: "\u{E70D}"; font-size: 12px; color: Theme.muted; }
+        ta := TouchArea { mouse-cursor: pointer; clicked => { root.page-down(); } }
+    }
+}
+
+component ScrollView inherits Rectangle {
+    sv := StdScrollView {
+        width: 100%;
+        height: 100%;
+        @children
+    }
+    MoreHint {
+        visible-h: sv.visible-height;
+        viewport-h: sv.content-height;
+        viewport-y: sv.content-y;
+        inset: Scrolling.inset;
+        page-down => { sv.content-y = max(sv.visible-height - sv.content-height, sv.content-y - sv.visible-height * 0.8); }
+    }
+}
+
+component FocusRing inherits Rectangle {
+    in property <bool> show;
+    in property <length> radius: 6px;
+    border-radius: radius;
+    border-width: show ? 2px : 0px;
+    border-color: Theme.ink;
+}
+
+// kind: 0 = accent, 1 = standard, 2 = subtle, 3 = danger, 4 = subtle danger
+component Btn inherits Rectangle {
+    in property <string> text;
+    in property <string> icon;
+    in property <int> kind: 1;
+    in property <bool> enabled: true;
+    callback clicked();
+
+    height: 32px;
+    min-width: max(kind == 2 || kind == 4 ? 64px : 96px, btn-row.min-width);
+    border-radius: 4px;
+    opacity: enabled ? 1 : 0.4;
+    background: kind == 0
+        ? (ta.pressed ? Theme.accent.with-alpha(0.8) : ta.has-hover ? Theme.accent.with-alpha(0.9) : Theme.accent)
+        : kind == 3
+        ? (ta.pressed ? Theme.danger.with-alpha(0.8) : ta.has-hover ? Theme.danger.with-alpha(0.9) : Theme.danger)
+        : kind == 1
+            ? (ta.pressed ? Theme.subtle : ta.has-hover ? Theme.control-hover : Theme.control)
+            : (ta.pressed ? Theme.subtle : ta.has-hover ? (kind == 4 ? Theme.danger-wash : Theme.subtle-strong) : transparent);
+    border-width: kind == 1 ? 1px : 0px;
+    border-color: Theme.control-stroke;
+    animate background { duration: Theme.quick; }
+    accessible-role: button;
+    accessible-label: text;
+    accessible-action-default => { if enabled { clicked(); } }
+
+    btn-row := HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 14px;
+        spacing: 8px;
+        alignment: center;
+        Text {
+            text: root.text;
+            color: root.kind == 0 || root.kind == 3 ? Theme.on-accent : root.kind == 4 ? Theme.danger : Theme.ink;
+            font-weight: 500;
+            vertical-alignment: center;
+        }
+        if root.icon != "": Icon { layout-order: L.en ? -1 : 0;
+            text: root.icon;
+            font-size: 14px;
+            color: root.kind == 0 || root.kind == 3 ? Theme.on-accent : root.kind == 4 ? Theme.danger : Theme.ink;
+        }
+    }
+    fs := FocusScope {
+        enabled: root.enabled;
+        focus-on-click: false;
+        key-pressed(e) => {
+            if e.text == " " || e.text == Key.Return { root.clicked(); return accept; }
+            reject
+        }
+    }
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+    FocusRing { show: fs.has-focus; x: -3px; y: -3px; width: root.width + 6px; height: root.height + 6px; }
+}
+
+component Toggle inherits Rectangle {
+    in property <bool> on;
+    in property <string> label;
+    callback toggled();
+    width: 40px;
+    height: 20px;
+    border-radius: 10px;
+    background: on ? Theme.accent : (ta.has-hover ? Theme.subtle-strong : Theme.subtle);
+    border-width: on ? 0px : 1px;
+    border-color: Theme.strong-stroke;
+    animate background { duration: Theme.quick; }
+    accessible-role: switch;
+    accessible-checked: on;
+    accessible-label: label;
+    accessible-action-default => { toggled(); }
+    Rectangle {
+        property <length> size: ta.has-hover ? 14px : 12px;
+        width: self.size;
+        height: self.size;
+        y: (root.height - self.height) / 2;
+        x: root.on != L.en ? 4px : root.width - self.width - 4px;
+        border-radius: self.height / 2;
+        background: root.on ? Theme.on-accent : Theme.muted;
+        animate x, width, height { duration: Theme.quick; easing: ease-out; }
+    }
+    ta := TouchArea { mouse-cursor: pointer; clicked => { root.toggled(); } }
+}
+
+component Tag inherits Rectangle {
+    in property <string> text;
+    in property <int> tone;
+    height: 20px;
+    border-radius: 10px;
+    background: tone == 1 ? Theme.accent-wash : tone == 2 ? Theme.staged-wash : tone == 3 ? Theme.danger-wash : tone == 4 ? Theme.success-wash : Theme.subtle-strong;
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+        Text {
+            text: root.text;
+            color: root.tone == 1 ? Theme.accent : root.tone == 2 ? Theme.staged : root.tone == 3 ? Theme.danger : root.tone == 4 ? Theme.success : Theme.muted;
+            font-size: 11.5px;
+            font-weight: 500;
+            vertical-alignment: center;
+        }
+    }
+}
+
+component GlyphTile inherits Rectangle {
+    in property <string> glyph;
+    in property <color> tone: Theme.accent;
+    in property <color> wash: Theme.accent-wash;
+    in property <length> glyph-size: 16px;
+    width: 36px;
+    height: 36px;
+    border-radius: 8px;
+    background: wash;
+    Icon { text: root.glyph; color: root.tone; font-size: root.glyph-size; }
+}
+
+component Meter inherits Rectangle {
+    in property <float> value;
+    in property <bool> warn;
+    in property <bool> staged;
+    height: 6px;
+    border-radius: 3px;
+    background: Theme.track;
+    Rectangle {
+        width: parent.width * clamp(root.value, 0, 1);
+        x: L.en ? 0px : parent.width - self.width;
+        border-radius: 3px;
+        background: root.warn ? Theme.danger : root.staged ? Theme.staged : Theme.accent;
+        animate width { duration: Theme.settle; easing: ease-out; }
+    }
+}
+
+component Chip inherits Rectangle {
+    in property <string> text;
+    in property <bool> selected;
+    callback clicked();
+    height: 30px;
+    min-width: label.preferred-width + 28px;
+    border-radius: 15px;
+    background: selected ? Theme.accent-wash : ta.has-hover ? Theme.subtle-strong : Theme.subtle;
+    border-width: 1px;
+    border-color: selected ? Theme.accent.with-alpha(0.6) : Theme.control-stroke;
+    animate background { duration: Theme.quick; }
+    accessible-role: button;
+    accessible-label: text;
+    accessible-action-default => { clicked(); }
+    label := Text {
+        text: root.text;
+        color: root.selected ? Theme.accent : Theme.ink;
+        font-weight: root.selected ? 600 : 400;
+        font-size: 13px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    ta := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
+}
+
+component IconBtn inherits Rectangle {
+    in property <string> icon;
+    in property <string> label;
+    in property <bool> danger;
+    callback clicked();
+    width: 32px;
+    height: 32px;
+    border-radius: 4px;
+    background: ta.pressed ? Theme.subtle : ta.has-hover ? Theme.subtle-strong : transparent;
+    accessible-role: button;
+    accessible-label: label;
+    accessible-action-default => { clicked(); }
+    Icon { text: root.icon; font-size: 14px; color: root.danger && ta.has-hover ? Theme.danger : Theme.muted; }
+    ta := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
+}
+
+component TextBox inherits Rectangle {
+    in property <string> placeholder;
+    in-out property <string> value <=> input.text;
+    in property <bool> ltr-text;
+    callback edited(string);
+    height: 34px;
+    border-radius: 4px;
+    background: input.has-focus ? Theme.card : Theme.control;
+    border-width: 1px;
+    border-color: Theme.control-stroke;
+    Rectangle {
+        y: parent.height - self.height;
+        height: input.has-focus ? 2px : 1px;
+        background: input.has-focus ? Theme.accent : Theme.strong-stroke.with-alpha(0.5);
+    }
+    if input.text == "": Text {
+        x: 12px;
+        width: parent.width - 24px;
+        text: root.placeholder;
+        color: Theme.faint;
+        horizontal-alignment: root.ltr-text ? TextHorizontalAlignment.left : Theme.start;
+        vertical-alignment: center;
+    }
+    input := TextInput {
+        x: 12px;
+        width: parent.width - 24px;
+        height: parent.height;
+        color: Theme.ink;
+        selection-background-color: Theme.accent.with-alpha(0.35);
+        horizontal-alignment: root.ltr-text ? TextHorizontalAlignment.left : Theme.start;
+        vertical-alignment: center;
+        single-line: true;
+        accessible-label: root.placeholder;
+        edited => { root.edited(self.text); }
+    }
+}
+
+component LangSwitch inherits Rectangle {
+    callback clicked();
+    height: 24px;
+    width: row.preferred-width;
+    border-radius: 12px;
+    background: ta.pressed ? Theme.subtle : ta.has-hover ? Theme.subtle-strong : transparent;
+    border-width: 1px;
+    border-color: Theme.control-stroke;
+    accessible-role: button;
+    accessible-label: L.en ? "Switch to Arabic" : "التبديل إلى الإنجليزية";
+    accessible-action-default => { clicked(); }
+    row := HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        Text { text: L.en ? "العربية" : "English"; font-size: 12px; color: Theme.ink; vertical-alignment: center; }
+    }
+    ta := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
+}
+
+component NavRow inherits Rectangle {
+    in property <string> label;
+    in property <string> icon;
+    in property <int> badge;
+    in property <bool> dot;
+    in property <bool> selected;
+    callback select();
+    height: 36px;
+    border-radius: 4px;
+    background: ta.pressed ? Theme.subtle : selected || ta.has-hover ? Theme.subtle-strong : transparent;
+    animate background { duration: Theme.quick; }
+    accessible-role: tab;
+    accessible-label: label;
+    accessible-action-default => { select(); }
+    HorizontalLayout {
+        padding-left: L.en ? 16px : 12px;
+        padding-right: L.en ? 12px : 16px;
+        spacing: 14px;
+        if root.badge > 0: VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: max(18px, t.preferred-width + 10px);
+                height: 18px;
+                border-radius: 9px;
+                background: Theme.staged;
+                t := Text { text: root.badge; color: Theme.on-staged; font-size: 11px; font-weight: 600; }
+            }
+        }
+        if root.dot: VerticalLayout { layout-order: L.en ? -1 : 0;
+            alignment: center;
+            Rectangle { width: 8px; height: 8px; border-radius: 4px; background: Theme.accent; }
+        }
+        Text { layout-order: L.en ? -2 : 0;
+            horizontal-stretch: 1;
+            text: root.label;
+            horizontal-alignment: Theme.start;
+            vertical-alignment: center;
+            color: Theme.ink;
+            font-weight: root.selected ? 500 : 400;
+        }
+        Icon { layout-order: L.en ? -3 : 0; width: 18px; text: root.icon; }
+    }
+    Rectangle {
+        x: L.en ? 0px : parent.width - 3px;
+        y: (parent.height - self.height) / 2;
+        width: 3px;
+        height: root.selected ? 16px : 0px;
+        border-radius: 1.5px;
+        background: Theme.accent;
+        animate height { duration: Theme.settle; easing: cubic-bezier(0, 0, 0, 1); }
+    }
+    ta := TouchArea { mouse-cursor: pointer; clicked => { root.select(); } }
+}
+
+component Card inherits Rectangle {
+    in property <bool> staged;
+    border-radius: 8px;
+    background: Theme.card;
+    border-width: 1px;
+    border-color: staged ? Theme.staged.with-alpha(0.55) : Theme.card-stroke;
+}
+
+component SectionHeading inherits Rectangle {
+    in property <string> text;
+    height: 40px;
+    Text {
+        y: parent.height - self.height - 6px;
+        width: parent.width;
+        text: root.text;
+        font-weight: 600;
+        font-size: Theme.fs-card;
+        color: Theme.ink;
+        horizontal-alignment: Theme.start;
+    }
+}
+
+// ------------------------------------------------------------------ disk map
+
+component SegView inherits Rectangle {
+    in property <Seg> s;
+    in property <bool> selected;
+    callback select();
+    property <bool> free: s.tone == 3;
+    border-radius: 6px;
+    clip: true;
+    background: free ? (ta.has-hover ? Theme.subtle : transparent) : s.tone == 0 ? Theme.seg-data : Theme.seg-sys;
+    border-width: selected ? 2px : (free || s.staged) ? 1px : 0px;
+    border-color: selected ? Theme.ink : s.staged ? Theme.staged : Theme.strong-stroke.with-alpha(0.45);
+    accessible-role: button;
+    accessible-label: s.label + " " + s.sub;
+    accessible-action-default => { select(); }
+
+    // used space fills from the start of the partition
+    if !free && s.used > 0: Rectangle {
+        y: 0;
+        height: parent.height;
+        width: parent.width * clamp(s.used, 0, 1);
+        x: L.en ? 0px : parent.width - self.width;
+        background: s.staged ? Theme.staged.with-alpha(0.22) : Theme.seg-used;
+    }
+    // kind bar along the top
+    if !free: Rectangle {
+        y: 0;
+        height: 4px;
+        background: s.staged ? Theme.staged : s.tone == 0 ? Theme.accent : Theme.seg-sys-bar;
+    }
+    if ta.has-hover && !selected: Rectangle { background: Theme.subtle; }
+    VerticalLayout {
+        padding-left: 6px;
+        padding-right: 6px;
+        padding-top: 8px;
+        padding-bottom: 4px;
+        alignment: center;
+        spacing: 0px;
+        Text {
+            text: root.s.label;
+            font-size: 12.5px;
+            font-weight: 600;
+            color: root.free ? Theme.muted : Theme.ink;
+            horizontal-alignment: center;
+            overflow: elide;
+        }
+        if root.s.sub != "": Text {
+            text: root.s.sub;
+            font-size: 11px;
+            color: Theme.muted;
+            horizontal-alignment: center;
+            overflow: elide;
+        }
+    }
+    ta := TouchArea { mouse-cursor: pointer; clicked => { root.select(); } }
+}
+
+component DiskMap inherits Rectangle {
+    in property <[Seg]> segs;
+    in property <string> selected;
+    callback select(string);
+    height: 62px;
+    HorizontalLayout {
+        spacing: 3px;
+        for s in root.segs: SegView {
+            s: s;
+            selected: s.key == root.selected;
+            horizontal-stretch: s.share;
+            preferred-width: 0px;
+            min-width: 10px;
+            select => { root.select(s.key); }
+        }
+    }
+}
+
+// One partition (or free space) under the map. Selecting it opens its actions.
+component PartRowView inherits Rectangle {
+    in property <PartRow> r;
+    in property <bool> selected;
+    in property <bool> busy;
+    callback select();
+    callback action(string);
+
+    border-radius: 6px;
+    background: selected ? Theme.subtle-strong : ta.has-hover ? Theme.subtle : transparent;
+    animate background { duration: Theme.quick; }
+
+    // first, so the action buttons above it get their own clicks
+    ta := TouchArea { mouse-cursor: pointer; clicked => { root.select(); } }
+    VerticalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        padding-top: 8px;
+        padding-bottom: 8px;
+        spacing: 8px;
+        HorizontalLayout {
+            spacing: 14px;
+            // end side: size
+            Text {
+                width: 96px;
+                text: root.r.size;
+                color: Theme.ink;
+                font-weight: 500;
+                horizontal-alignment: Theme.end;
+                vertical-alignment: center;
+            }
+            // usage
+            VerticalLayout { layout-order: L.en ? -1 : 0;
+                width: 170px;
+                alignment: center;
+                spacing: 4px;
+                if root.r.used >= 0: Meter { value: root.r.used; warn: root.r.used > 0.9 && root.r.staged-text == ""; staged: root.r.staged-text != ""; }
+                Text { text: root.r.used-text; font-size: Theme.fs-caption; color: Theme.muted; horizontal-alignment: Theme.start; overflow: elide; }
+            }
+            // name, details and tags
+            VerticalLayout { layout-order: L.en ? -2 : 0;
+                horizontal-stretch: 1;
+                alignment: center;
+                spacing: 2px;
+                HorizontalLayout {
+                    spacing: 6px;
+                    alignment: L.en ? start : end;
+                    for t in root.r.tags: VerticalLayout { alignment: center; Tag { text: t.text; tone: t.tone; } }
+                    Text { layout-order: L.en ? -100 : 0; text: root.r.title; color: root.r.free ? Theme.muted : Theme.ink; font-weight: 600; vertical-alignment: center; overflow: elide; }
+                }
+                Text { text: root.r.detail; color: Theme.muted; font-size: Theme.fs-caption; horizontal-alignment: Theme.start; overflow: elide; }
+                if root.r.staged-text != "": Text { text: root.r.staged-text; color: Theme.staged; font-size: Theme.fs-caption; font-weight: 500; horizontal-alignment: Theme.start; wrap: word-wrap; }
+            }
+            // start side: kind swatch
+            VerticalLayout { layout-order: L.en ? -3 : 0;
+                alignment: center;
+                Rectangle {
+                    width: 12px;
+                    height: 12px;
+                    border-radius: 3px;
+                    background: root.r.staged-text != "" ? Theme.staged : root.r.tone == 0 ? Theme.accent : root.r.tone == 3 ? transparent : Theme.seg-sys-bar;
+                    border-width: root.r.tone == 3 ? 1px : 0px;
+                    border-color: Theme.strong-stroke;
+                }
+            }
+        }
+        // actions, at the start side under the name
+        if root.selected: HorizontalLayout {
+            spacing: 6px;
+            padding-right: L.en ? 0px : 26px;
+            padding-left: L.en ? 26px : 0px;
+            Rectangle { layout-order: L.en ? 20 : 0; horizontal-stretch: 1; }
+            if root.r.lock-text != "": Text { layout-order: L.en ? 10 : 0; text: root.r.lock-text; color: Theme.muted; font-size: Theme.fs-caption; vertical-alignment: center; wrap: word-wrap; horizontal-alignment: Theme.start; }
+            if root.r.can-delete: Btn { layout-order: L.en ? 9 : 0; kind: 4; text: L.en ? "Delete" : "حذف"; icon: "\u{E74D}"; enabled: !root.busy; clicked => { root.action("delete"); } }
+            if root.r.can-format: Btn { layout-order: L.en ? 8 : 0; kind: 2; text: L.en ? "Format" : "تنسيق"; icon: "\u{E75C}"; enabled: !root.busy; clicked => { root.action("format"); } }
+            if root.r.can-label: Btn { layout-order: L.en ? 7 : 0; kind: 2; text: L.en ? "Rename" : "تسمية"; icon: "\u{E8AC}"; enabled: !root.busy; clicked => { root.action("label"); } }
+            if root.r.can-letter: Btn { layout-order: L.en ? 6 : 0; kind: 2; text: L.en ? "Drive letter" : "حرف القرص"; icon: "\u{E8C1}"; enabled: !root.busy; clicked => { root.action("letter"); } }
+            if root.r.can-split: Btn { layout-order: L.en ? 6 : 0; kind: 2; text: L.en ? "Split" : "تقسيم"; icon: "\u{E8A4}"; enabled: !root.busy; clicked => { root.action("split"); } }
+            if root.r.can-resize: Btn { layout-order: L.en ? 5 : 0; kind: 1; text: L.en ? "Resize" : "تغيير الحجم"; icon: "\u{E740}"; enabled: !root.busy; clicked => { root.action("resize"); } }
+            if root.r.can-create: Btn { layout-order: L.en ? 4 : 0; kind: 0; text: L.en ? "Create partition" : "إنشاء قسم"; icon: "\u{E710}"; enabled: !root.busy; clicked => { root.action("create"); } }
+        }
+        // tools that keep the files: a second, quieter row
+        if root.selected && (root.r.can-check || root.r.can-convert || root.r.can-wipe || root.r.can-hide || root.r.can-show): HorizontalLayout {
+            spacing: 6px;
+            padding-right: L.en ? 0px : 26px;
+            padding-left: L.en ? 26px : 0px;
+            Rectangle { layout-order: L.en ? 20 : 0; horizontal-stretch: 1; }
+            if root.r.can-wipe: Btn { layout-order: L.en ? 9 : 0; kind: 2; text: L.en ? "Wipe free space" : "مسح المساحة الفارغة"; icon: "\u{E75C}"; enabled: !root.busy; clicked => { root.action("wipe"); } }
+            if root.r.can-hide: Btn { layout-order: L.en ? 8 : 0; kind: 2; text: L.en ? "Hide" : "إخفاء"; icon: "\u{ED1A}"; enabled: !root.busy; clicked => { root.action("hide"); } }
+            if root.r.can-show: Btn { layout-order: L.en ? 7 : 0; kind: 1; text: L.en ? "Show" : "إظهار"; icon: "\u{E7B3}"; enabled: !root.busy; clicked => { root.action("show"); } }
+            if root.r.can-convert: Btn { layout-order: L.en ? 6 : 0; kind: 2; text: L.en ? "Convert to NTFS" : "تحويل إلى NTFS"; icon: "\u{E8AB}"; enabled: !root.busy; clicked => { root.action("convert"); } }
+            if root.r.can-check: Btn { layout-order: L.en ? 5 : 0; kind: 2; text: L.en ? "Check and repair" : "فحص وإصلاح"; icon: "\u{E9D5}"; enabled: !root.busy; clicked => { root.action("check"); } }
+        }
+        // where the partition is: move it, copy it, take the next one into it
+        if root.selected && (root.r.can-move || root.r.can-copy || root.r.can-merge): HorizontalLayout {
+            spacing: 6px;
+            padding-right: L.en ? 0px : 26px;
+            padding-left: L.en ? 26px : 0px;
+            Rectangle { layout-order: L.en ? 20 : 0; horizontal-stretch: 1; }
+            if root.r.can-merge: Btn { layout-order: L.en ? 7 : 0; kind: 2; text: L.en ? "Merge the next one into it" : "دمج التالي فيه"; icon: "\u{E71B}"; enabled: !root.busy; clicked => { root.action("merge"); } }
+            if root.r.can-copy: Btn { layout-order: L.en ? 6 : 0; kind: 2; text: L.en ? "Copy" : "نسخ"; icon: "\u{E8C8}"; enabled: !root.busy; clicked => { root.action("copy"); } }
+            if root.r.can-move: Btn { layout-order: L.en ? 5 : 0; kind: 2; text: L.en ? "Move" : "نقل"; icon: "\u{E7C2}"; enabled: !root.busy; clicked => { root.action("move"); } }
+        }
+    }
+}
+
+component DiskCard inherits Card {
+    in property <DiskView> d;
+    in property <string> selected;
+    in property <bool> busy;
+    callback select(string);
+    callback action(string, string);
+    callback initialize(int);
+    callback disk-action(string, int);
+    staged: d.staged;
+
+    VerticalLayout {
+        padding: 18px;
+        padding-bottom: 10px;
+        spacing: 12px;
+        // header
+        HorizontalLayout {
+            spacing: 14px;
+            VerticalLayout {
+                alignment: center;
+                spacing: 4px;
+                Text { text: root.d.size; font-size: 18px; font-weight: 600; color: Theme.ink; horizontal-alignment: Theme.end; }
+                HorizontalLayout {
+                    spacing: 2px;
+                    alignment: L.en ? end : start;
+                    if !root.d.raw: Btn { kind: 2; text: L.en ? "Surface test" : "فحص السطح"; icon: "\u{E9D9}"; clicked => { root.disk-action("surface", root.d.number); } }
+                    if root.d.can-convert: Btn { layout-order: L.en ? -1 : 0; kind: 2; text: root.d.convert-text; icon: "\u{E8AB}"; enabled: !root.busy; clicked => { root.disk-action("convert-style", root.d.number); } }
+                    if root.d.can-clone: Btn { layout-order: L.en ? -2 : 0; kind: 2; text: L.en ? "Clone" : "استنساخ"; icon: "\u{E8C8}"; enabled: !root.busy; clicked => { root.disk-action("clone", root.d.number); } }
+                }
+            }
+            Rectangle { layout-order: L.en ? -1 : 0; horizontal-stretch: 1; }
+            VerticalLayout { layout-order: L.en ? -2 : 0;
+                alignment: center;
+                spacing: 4px;
+                Text { text: root.d.title; font-size: Theme.fs-card; font-weight: 600; color: Theme.ink; horizontal-alignment: Theme.start; overflow: elide; }
+                HorizontalLayout {
+                    spacing: 6px;
+                    alignment: L.en ? start : end;
+                    for t in root.d.tags: Tag { text: t.text; tone: t.tone; }
+                    Text { layout-order: L.en ? -100 : 0; text: root.d.sub; font-size: Theme.fs-caption; color: Theme.muted; vertical-alignment: center; }
+                }
+            }
+            VerticalLayout { layout-order: L.en ? -3 : 0;
+                alignment: center;
+                GlyphTile { glyph: root.d.glyph; }
+            }
+        }
+        if !root.d.raw: DiskMap {
+            segs: root.d.segs;
+            selected: root.selected;
+            select(k) => { root.select(k); }
+        }
+        if root.d.raw: Rectangle {
+            height: 84px;
+            border-radius: 6px;
+            border-width: 1px;
+            border-color: Theme.strong-stroke.with-alpha(0.45);
+            HorizontalLayout {
+                padding: 16px;
+                spacing: 12px;
+                VerticalLayout { alignment: center; Btn { kind: 0; text: L.en ? "Initialize disk" : "تهيئة القرص"; icon: "\u{E710}"; enabled: !root.busy; clicked => { root.initialize(root.d.number); } } }
+                Text { layout-order: L.en ? -1 : 0; horizontal-stretch: 1; text: root.d.note; color: Theme.muted; wrap: word-wrap; vertical-alignment: center; horizontal-alignment: Theme.start; }
+            }
+        }
+        if root.d.note != "" && !root.d.raw: Text { text: root.d.note; color: Theme.muted; font-size: Theme.fs-caption; horizontal-alignment: Theme.start; wrap: word-wrap; }
+        VerticalLayout {
+            spacing: 2px;
+            for r in root.d.rows: PartRowView {
+                r: r;
+                selected: r.key == root.selected;
+                busy: root.busy;
+                select => { root.select(r.key); }
+                action(a) => { root.action(a, r.key); }
+            }
+        }
+    }
+}
+
+component StatTile inherits Card {
+    in property <Stat> s;
+    height: 84px;
+    HorizontalLayout {
+        padding-left: 16px;
+        padding-right: 16px;
+        spacing: 12px;
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 1px;
+            Text { text: root.s.label; color: Theme.muted; font-size: Theme.fs-caption; horizontal-alignment: Theme.start; }
+            Text { text: root.s.value; color: Theme.ink; font-size: 20px; font-weight: 600; horizontal-alignment: Theme.start; overflow: elide; }
+            Text { text: root.s.sub; color: Theme.faint; font-size: 11.5px; horizontal-alignment: Theme.start; overflow: elide; }
+        }
+        VerticalLayout { layout-order: L.en ? -1 : 0; alignment: center; GlyphTile { glyph: root.s.glyph; } }
+    }
+}
+
+component HealthCard inherits Card {
+    in property <HealthView> h;
+    VerticalLayout {
+        padding: 18px;
+        spacing: 12px;
+        HorizontalLayout {
+            spacing: 14px;
+            VerticalLayout {
+                alignment: center;
+                Tag { text: root.h.status; tone: root.h.tone == 1 ? 4 : root.h.tone == 2 ? 2 : root.h.tone == 3 ? 3 : 0; }
+            }
+            Rectangle { layout-order: L.en ? -1 : 0; horizontal-stretch: 1; }
+            VerticalLayout { layout-order: L.en ? -2 : 0;
+                alignment: center;
+                spacing: 2px;
+                Text { text: root.h.title; font-weight: 600; font-size: Theme.fs-card; color: Theme.ink; horizontal-alignment: Theme.start; overflow: elide; }
+                Text { text: root.h.sub; color: Theme.muted; font-size: Theme.fs-caption; horizontal-alignment: Theme.start; }
+            }
+            VerticalLayout { layout-order: L.en ? -3 : 0;
+                alignment: center;
+                GlyphTile {
+                    glyph: root.h.glyph;
+                    tone: root.h.tone == 1 ? Theme.success : root.h.tone == 2 ? Theme.staged : root.h.tone == 3 ? Theme.danger : Theme.muted;
+                    wash: root.h.tone == 1 ? Theme.success-wash : root.h.tone == 2 ? Theme.staged-wash : root.h.tone == 3 ? Theme.danger-wash : Theme.subtle-strong;
+                }
+            }
+        }
+        Rectangle { height: 1px; background: Theme.card-stroke; }
+        VerticalLayout {
+            spacing: 8px;
+            for l in root.h.lines: HorizontalLayout {
+                spacing: 16px;
+                Text { horizontal-stretch: 1; text: l.value; color: Theme.ink; horizontal-alignment: Theme.start; wrap: word-wrap; }
+                Text { layout-order: L.en ? -1 : 0; width: 170px; text: l.label; color: Theme.muted; horizontal-alignment: Theme.start; }
+            }
+        }
+        if root.h.note != "": Text { text: root.h.note; color: Theme.faint; font-size: Theme.fs-caption; horizontal-alignment: Theme.start; wrap: word-wrap; }
+    }
+}
+
+// ------------------------------------------------------------------ dialogs
+
+// mode: 1 create, 2 resize, 3 format, 4 drive letter, 5 name, 6 delete, 7 initialize,
+//       8 split (size of the new partition, then as create), 9 confirm only, 10 show (letter),
+//       11 move (slider: space before it), 12 copy (where, letter), 13 clone (onto which disk),
+//       14 merge (folder name), 15 recover (letter)
+component OpDialog inherits Rectangle {
+    in property <int> mode;
+    in property <string> title;
+    in property <string> body;
+    in property <string> action;
+    in property <bool> danger;
+    in property <float> min-mib;
+    in property <float> max-mib;
+    in-out property <float> value-mib;
+    in-out property <string> size-input;
+    in property <string> size-text;
+    in property <string> hint;
+    in property <[string]> fs-list;
+    in-out property <int> fs;
+    in-out property <string> label;
+    in property <[string]> letters;
+    in-out property <int> letter;
+    in-out property <bool> full;
+    in property <string> slider-label;
+    in property <[string]> choices;
+    in-out property <int> choice;
+    in property <string> choice-label;
+    in property <string> error;
+    in property <bool> ok;
+    callback changed();
+    callback size-typed(string);
+    callback confirmed();
+    callback close();
+
+    background: Theme.scrim;
+    init => { keys.focus(); }
+    TouchArea { clicked => { root.close(); } }
+    keys := FocusScope {
+        key-pressed(e) => {
+            if e.text == Key.Escape { root.close(); return accept; }
+            reject
+        }
+    }
+    Rectangle {
+        width: min(520px, root.width - 64px);
+        height: inner.preferred-height;
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+        border-radius: 8px;
+        clip: true;
+        background: Theme.layer;
+        border-width: 1px;
+        border-color: Theme.card-stroke;
+        drop-shadow-blur: 48px;
+        drop-shadow-offset-y: 16px;
+        drop-shadow-color: Theme.shadow;
+        TouchArea { }
+        inner := VerticalLayout {
+            VerticalLayout {
+                padding: 24px;
+                spacing: 12px;
+                Text { text: root.title; font-size: Theme.fs-subtitle; font-weight: 600; color: Theme.ink; horizontal-alignment: Theme.start; wrap: word-wrap; }
+                if root.body != "": Text { text: root.body; color: root.danger ? Theme.danger : Theme.muted; horizontal-alignment: Theme.start; wrap: word-wrap; }
+
+                // size: a slider and a box for an exact figure in GB
+                if root.mode == 1 || root.mode == 2 || root.mode == 8 || root.mode == 11: VerticalLayout {
+                    spacing: 6px;
+                    if root.slider-label != "": Text { text: root.slider-label; color: Theme.ink; font-weight: 500; horizontal-alignment: Theme.start; }
+                    HorizontalLayout {
+                        spacing: 10px;
+                        TextBox {
+                            width: 120px;
+                            ltr-text: true;
+                            value <=> root.size-input;
+                            placeholder: "GB";
+                            edited(t) => { root.size-typed(t); }
+                        }
+                        Text { layout-order: L.en ? -1 : 0; text: L.en ? "GB" : "غيغابايت"; color: Theme.muted; vertical-alignment: center; }
+                        Text { layout-order: L.en ? -2 : 0; horizontal-stretch: 1; text: root.size-text; color: Theme.ink; font-weight: 600; font-size: 18px; vertical-alignment: center; horizontal-alignment: Theme.start; }
+                    }
+                    Slider {
+                        minimum: root.min-mib;
+                        maximum: root.max-mib;
+                        value <=> root.value-mib;
+                        changed => { root.changed(); }
+                    }
+                    if root.hint != "": Text { text: root.hint; color: Theme.muted; font-size: Theme.fs-caption; horizontal-alignment: Theme.start; wrap: word-wrap; }
+                }
+
+                if root.mode == 1 || root.mode == 3 || root.mode == 8: VerticalLayout {
+                    spacing: 6px;
+                    Text { text: L.en ? "File system" : "نظام الملفات"; color: Theme.ink; font-weight: 500; horizontal-alignment: Theme.start; }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: L.en ? start : end;
+                        for f[i] in root.fs-list: Chip {
+                            text: f;
+                            selected: i == root.fs;
+                            clicked => { root.fs = i; root.changed(); }
+                        }
+                    }
+                }
+
+                if root.mode == 12 || root.mode == 13: VerticalLayout {
+                    spacing: 6px;
+                    Text { text: root.choice-label; color: Theme.ink; font-weight: 500; horizontal-alignment: Theme.start; }
+                    ComboBox {
+                        model: root.choices;
+                        current-index <=> root.choice;
+                        selected => { root.changed(); }
+                    }
+                }
+
+                if root.mode == 1 || root.mode == 3 || root.mode == 5 || root.mode == 8 || root.mode == 14: VerticalLayout {
+                    spacing: 6px;
+                    Text {
+                        text: root.mode == 14 ? (L.en ? "Folder for its files" : "المجلد الذي تُنسخ إليه ملفاته") : (L.en ? "Name (optional)" : "الاسم (اختياري)");
+                        color: Theme.ink;
+                        font-weight: 500;
+                        horizontal-alignment: Theme.start;
+                    }
+                    TextBox {
+                        value <=> root.label;
+                        placeholder: root.mode == 14 ? "" : (L.en ? "For example: Backups" : "مثال: نسخ احتياطية");
+                        edited => { root.changed(); }
+                    }
+                }
+
+                if root.mode == 3: HorizontalLayout {
+                    spacing: 12px;
+                    VerticalLayout {
+                        alignment: center;
+                        Toggle { on: root.full; label: L.en ? "Erase every sector" : "مسح كل القطاعات"; toggled => { root.full = !root.full; root.changed(); } }
+                    }
+                    VerticalLayout { layout-order: L.en ? -1 : 0;
+                        horizontal-stretch: 1;
+                        spacing: 2px;
+                        Text { text: L.en ? "Erase every sector" : "مسح كل القطاعات"; color: Theme.ink; font-weight: 500; horizontal-alignment: Theme.start; }
+                        Text {
+                            text: L.en ? "Writes zeros over the whole partition so old files can't be recovered. Much slower than a quick format."
+                                       : "يكتب أصفارًا فوق القسم كله فلا تُسترجع الملفات القديمة. أبطأ بكثير من التنسيق السريع.";
+                            color: Theme.muted;
+                            font-size: Theme.fs-caption;
+                            horizontal-alignment: Theme.start;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+
+                if root.mode == 1 || root.mode == 4 || root.mode == 8 || root.mode == 10 || root.mode == 12 || root.mode == 15: VerticalLayout {
+                    spacing: 6px;
+                    Text { text: L.en ? "Drive letter" : "حرف القرص"; color: Theme.ink; font-weight: 500; horizontal-alignment: Theme.start; }
+                    HorizontalLayout {
+                        alignment: L.en ? start : end;
+                        ComboBox {
+                            width: 180px;
+                            model: root.letters;
+                            current-index <=> root.letter;
+                            selected => { root.changed(); }
+                        }
+                    }
+                }
+
+                if root.error != "": HorizontalLayout {
+                    spacing: 8px;
+                    Text { horizontal-stretch: 1; text: root.error; color: Theme.danger; horizontal-alignment: Theme.start; wrap: word-wrap; }
+                    Icon { layout-order: L.en ? -1 : 0; text: "\u{E783}"; color: Theme.danger; font-size: 14px; }
+                }
+            }
+            Rectangle {
+                height: 80px;
+                background: Theme.canvas;
+                Rectangle { y: 0px; height: 1px; background: Theme.card-stroke; }
+                HorizontalLayout {
+                    padding: 24px;
+                    spacing: 8px;
+                    Btn { horizontal-stretch: 1; kind: 1; text: L.en ? "Cancel" : "إلغاء"; clicked => { root.close(); } }
+                    Btn { layout-order: L.en ? -1 : 0; horizontal-stretch: 1; kind: root.danger ? 3 : 0; enabled: root.ok; text: root.action; clicked => { root.confirmed(); } }
+                }
+            }
+        }
+    }
+}
+
+component ReviewDialog inherits Rectangle {
+    in property <[PlanItem]> items;
+    in property <bool> danger;
+    in property <bool> elevated;
+    callback apply();
+    callback remove(int);
+    callback close();
+
+    background: Theme.scrim;
+    init => { keys.focus(); }
+    TouchArea { clicked => { root.close(); } }
+    keys := FocusScope {
+        key-pressed(e) => {
+            if e.text == Key.Escape { root.close(); return accept; }
+            reject
+        }
+    }
+    Rectangle {
+        width: min(620px, root.width - 64px);
+        height: min(root.height - 80px, inner.preferred-height);
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+        border-radius: 8px;
+        clip: true;
+        background: Theme.layer;
+        border-width: 1px;
+        border-color: Theme.card-stroke;
+        drop-shadow-blur: 48px;
+        drop-shadow-offset-y: 16px;
+        drop-shadow-color: Theme.shadow;
+        TouchArea { }
+        inner := VerticalLayout {
+            VerticalLayout {
+                padding: 24px;
+                padding-bottom: 12px;
+                spacing: 6px;
+                Text { text: L.en ? "Review the changes" : "راجع التغييرات"; font-size: Theme.fs-subtitle; font-weight: 600; color: Theme.ink; horizontal-alignment: Theme.start; }
+                Text {
+                    text: L.en ? "They run in this order, and stop at the first one Windows refuses. Back up anything important on partitions that will be deleted or formatted."
+                               : "تُنفَّذ بهذا الترتيب، وتتوقف عند أول عملية يرفضها Windows. انسخ احتياطيًا ما يهمك من الأقسام التي ستُحذف أو تُنسَّق.";
+                    color: Theme.muted;
+                    horizontal-alignment: Theme.start;
+                    wrap: word-wrap;
+                }
+            }
+            StdScrollView {
+                vertical-stretch: 1;
+                min-height: min(list.preferred-height, 120px);
+                preferred-height: list.preferred-height;
+                list := VerticalLayout {
+                    padding-left: 24px;
+                    padding-right: 24px;
+                    padding-bottom: 12px;
+                    spacing: 6px;
+                    for it in root.items: Card {
+                        staged: true;
+                        HorizontalLayout {
+                            padding: 12px;
+                            padding-left: L.en ? 14px : 8px;
+                            padding-right: L.en ? 8px : 14px;
+                            spacing: 12px;
+                            VerticalLayout { alignment: center; IconBtn { icon: "\u{E711}"; label: L.en ? "Remove from the plan" : "أزل من الخطة"; danger: true; clicked => { root.remove(it.index); } } }
+                            VerticalLayout { layout-order: L.en ? -1 : 0;
+                                horizontal-stretch: 1;
+                                alignment: center;
+                                spacing: 2px;
+                                Text { text: it.title; color: Theme.ink; font-weight: 500; horizontal-alignment: Theme.start; wrap: word-wrap; }
+                                Text { text: it.note; color: it.danger ? Theme.danger : Theme.muted; font-size: Theme.fs-caption; horizontal-alignment: Theme.start; wrap: word-wrap; }
+                            }
+                            VerticalLayout { layout-order: L.en ? -2 : 0;
+                                alignment: center;
+                                Rectangle {
+                                    width: 24px;
+                                    height: 24px;
+                                    border-radius: 12px;
+                                    background: Theme.staged-wash;
+                                    Text { text: it.index + 1; color: Theme.staged; font-weight: 600; font-size: 12px; }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Rectangle {
+                height: 80px;
+                background: Theme.canvas;
+                Rectangle { y: 0px; height: 1px; background: Theme.card-stroke; }
+                HorizontalLayout {
+                    padding: 24px;
+                    spacing: 8px;
+                    Btn { kind: 1; text: L.en ? "Close" : "إغلاق"; clicked => { root.close(); } }
+                    if !root.elevated: Text { layout-order: L.en ? -1 : 0; horizontal-stretch: 1; text: L.en ? "Windows will ask for administrator permission." : "سيطلب Windows إذن المسؤول."; color: Theme.muted; font-size: Theme.fs-caption; vertical-alignment: center; horizontal-alignment: Theme.end; wrap: word-wrap; }
+                    if root.elevated: Rectangle { layout-order: L.en ? -1 : 0; horizontal-stretch: 1; }
+                    Btn { layout-order: L.en ? -2 : 0; kind: root.danger ? 3 : 0; text: L.en ? "Apply changes" : "تطبيق التغييرات"; icon: root.elevated ? "\u{E73E}" : "\u{EA18}"; enabled: root.items.length > 0; clicked => { root.apply(); } }
+                }
+            }
+        }
+    }
+}
+
+// mode: 0 hidden, 1 staged, 2 busy, 3 done, 4 error
+component Tray inherits Rectangle {
+    in property <int> mode;
+    in property <string> text;
+    in property <string> detail;
+    callback apply();
+    callback review();
+    callback discard();
+    callback dismiss();
+
+    height: 68px;
+    border-radius: 8px;
+    background: Theme.card;
+    border-width: 1px;
+    border-color: mode == 1 ? Theme.staged.with-alpha(0.55) : mode == 4 ? Theme.danger.with-alpha(0.5) : Theme.card-stroke;
+    drop-shadow-blur: 28px;
+    drop-shadow-offset-y: 8px;
+    drop-shadow-color: Theme.shadow;
+
+    HorizontalLayout {
+        padding-left: 16px;
+        padding-right: 16px;
+        spacing: 8px;
+        if root.mode == 1: VerticalLayout { alignment: center; Btn { kind: 2; text: L.en ? "Discard" : "إلغاء الكل"; clicked => { root.discard(); } } }
+        if root.mode == 1: VerticalLayout { layout-order: L.en ? -1 : 0; alignment: center; Btn { kind: 1; text: L.en ? "Review" : "مراجعة"; clicked => { root.review(); } } }
+        if root.mode == 1: VerticalLayout { layout-order: L.en ? -2 : 0; alignment: center; Btn { kind: 0; text: L.en ? "Apply changes" : "تطبيق التغييرات"; icon: "\u{E73E}"; clicked => { root.review(); } } }
+        if root.mode >= 3: VerticalLayout { layout-order: L.en ? -3 : 0; alignment: center; Btn { kind: 2; text: L.en ? "Close" : "إغلاق"; clicked => { root.dismiss(); } } }
+        Rectangle { layout-order: L.en ? -5 : 0; horizontal-stretch: 1; }
+        VerticalLayout { layout-order: L.en ? -6 : 0;
+            alignment: center;
+            spacing: 1px;
+            Text { text: root.text; font-weight: 600; color: Theme.ink; horizontal-alignment: Theme.start; overflow: elide; }
+            if root.detail != "": Text { text: root.detail; color: Theme.muted; font-size: Theme.fs-caption; horizontal-alignment: Theme.start; overflow: elide; }
+        }
+        VerticalLayout { layout-order: L.en ? -7 : 0;
+            alignment: center;
+            if root.mode == 1: GlyphTile { glyph: "\u{E823}"; tone: Theme.staged; wash: Theme.staged-wash; }
+            if root.mode == 2: Rectangle { width: 36px; height: 36px; Spinner { width: 24px; height: 24px; indeterminate: true; } }
+            if root.mode == 3: GlyphTile { glyph: "\u{E73E}"; tone: Theme.success; wash: Theme.success-wash; }
+            if root.mode == 4: GlyphTile { glyph: "\u{E783}"; tone: Theme.danger; wash: Theme.danger-wash; }
+        }
+    }
+}
+
+// ------------------------------------------------------------------ space and tools
+
+// A row of choices that wraps into as many lines as it needs is not available in Slint's layouts;
+// drives and disks are few, so a scrolling row of cards does the job.
+component ChoiceCard inherits Rectangle {
+    in property <VolChip> v;
+    in property <bool> selected;
+    in property <bool> enabled: true;
+    callback clicked();
+    width: max(150px, inner.preferred-width + 28px);
+    height: 54px;
+    border-radius: 6px;
+    background: selected ? Theme.accent-wash : ta.has-hover ? Theme.card-hover : Theme.card;
+    border-width: 1px;
+    border-color: selected ? Theme.accent.with-alpha(0.6) : Theme.card-stroke;
+    opacity: enabled || selected ? 1 : 0.5;
+    accessible-role: button;
+    accessible-label: v.label;
+    accessible-action-default => { clicked(); }
+    inner := VerticalLayout {
+        padding-left: 14px;
+        padding-right: 14px;
+        alignment: center;
+        spacing: 1px;
+        Text { text: root.v.label; color: root.selected ? Theme.accent : Theme.ink; font-weight: 600; horizontal-alignment: Theme.start; }
+        Text { text: root.v.sub; color: Theme.muted; font-size: 11.5px; horizontal-alignment: Theme.start; }
+    }
+    ta := TouchArea { enabled: root.enabled; mouse-cursor: pointer; clicked => { root.clicked(); } }
+}
+
+component ChoiceRow inherits Rectangle {
+    in property <[VolChip]> items;
+    in property <string> selected;
+    in property <bool> enabled: true;
+    callback pick(string);
+    // room under the cards for the scroll bar when there are more than fit
+    height: 68px;
+    StdScrollView {
+        width: 100%;
+        height: 100%;
+        content-width: max(self.visible-width, row.preferred-width);
+        // Arabic starts at the right end, where the first card is
+        content-x: L.en ? 0px : min(0px, self.visible-width - self.content-width);
+        row := HorizontalLayout {
+            spacing: 8px;
+            padding-bottom: 10px;
+            alignment: L.en ? start : end;
+            width: max(parent.width, self.preferred-width);
+            for v[i] in root.items: ChoiceCard {
+                // Arabic: the first drive at the right
+                layout-order: L.en ? i : root.items.length - i;
+                v: v;
+                selected: v.key == root.selected;
+                enabled: root.enabled;
+                clicked => { root.pick(v.key); }
+            }
+        }
+    }
+}
+
+component SpaceRowView inherits Rectangle {
+    in property <SpaceRow> r;
+    callback open();
+    height: 52px;
+    border-radius: 6px;
+    background: r.can-open && ta.has-hover ? Theme.subtle : transparent;
+    accessible-role: button;
+    accessible-label: r.name + " " + r.size;
+    accessible-action-default => { if r.can-open { open(); } }
+    ta := TouchArea { mouse-cursor: root.r.can-open ? pointer : default; clicked => { if root.r.can-open { root.open(); } } }
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 14px;
+        Text { width: 96px; text: root.r.size; color: Theme.ink; font-weight: 500; horizontal-alignment: Theme.end; vertical-alignment: center; }
+        VerticalLayout { layout-order: L.en ? -1 : 0;
+            width: 180px;
+            alignment: center;
+            spacing: 4px;
+            Meter { value: root.r.share; }
+            Text { text: round(root.r.share * 1000) / 10 + "%"; color: Theme.faint; font-size: 11px; horizontal-alignment: Theme.start; }
+        }
+        VerticalLayout { layout-order: L.en ? -2 : 0;
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 1px;
+            Text { text: root.r.name; color: root.r.kind == 0 ? Theme.ink : Theme.muted; font-weight: root.r.kind == 0 ? 600 : 400; horizontal-alignment: Theme.start; overflow: elide; }
+            if root.r.sub != "": Text { text: root.r.sub; color: Theme.muted; font-size: Theme.fs-caption; horizontal-alignment: Theme.start; }
+        }
+        VerticalLayout { layout-order: L.en ? -3 : 0;
+            alignment: center;
+            Icon { width: 20px; text: root.r.kind == 0 ? "\u{E8B7}" : root.r.kind == 1 ? "\u{E8A5}" : "\u{E712}"; color: root.r.kind == 0 ? Theme.staged : Theme.faint; font-size: 16px; }
+        }
+        VerticalLayout { layout-order: L.en ? 10 : -10;
+            alignment: center;
+            Icon { width: 14px; text: L.en ? "\u{E76C}" : "\u{E76B}"; font-size: 11px; color: root.r.can-open ? Theme.faint : transparent; }
+        }
+    }
+}
+
+component CheckRowView inherits Rectangle {
+    in property <CheckRow> c;
+    height: 44px;
+    HorizontalLayout {
+        spacing: 14px;
+        Text { horizontal-stretch: 1; text: root.c.value; color: Theme.ink; horizontal-alignment: Theme.start; vertical-alignment: center; overflow: elide; }
+        Text { layout-order: L.en ? -1 : 0; width: 290px; text: root.c.label; color: Theme.muted; overflow: elide; horizontal-alignment: Theme.start; vertical-alignment: center; }
+        VerticalLayout { layout-order: L.en ? -2 : 0;
+            alignment: center;
+            Rectangle {
+                width: 22px;
+                height: 22px;
+                border-radius: 11px;
+                background: root.c.state == 1 ? Theme.success-wash : root.c.state == 2 ? Theme.danger-wash : root.c.state == 3 ? Theme.staged-wash : Theme.subtle-strong;
+                Icon {
+                    text: root.c.state == 1 ? "\u{E73E}" : root.c.state == 2 ? "\u{E711}" : root.c.state == 3 ? "\u{E7BA}" : "\u{E9CE}";
+                    font-size: 11px;
+                    color: root.c.state == 1 ? Theme.success : root.c.state == 2 ? Theme.danger : root.c.state == 3 ? Theme.staged : Theme.muted;
+                }
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------------ window
+
+export component AppWindow inherits Window {
+    title: "Rust Partition Manager";
+    icon: @image-url("../assets/app-64.png");
+    preferred-width: 1180px;
+    preferred-height: 800px;
+    min-width: 920px;
+    min-height: 640px;
+    background: Theme.canvas;
+    default-font-family: "IBM Plex Sans Arabic";
+    default-font-size: Theme.fs-body;
+
+    in property <string> page: "disks";
+    in property <int> pending;
+    in property <bool> elevated;
+    in property <bool> busy;
+
+    // disks
+    in property <[Stat]> stats;
+    in property <[DiskView]> disks;
+    in-out property <string> selected;
+    in property <bool> loading;
+
+    // health
+    in property <[HealthView]> health;
+    in property <bool> health-loading;
+    in property <string> health-note;
+
+    // history
+    in property <[HistItem]> history;
+
+    // space analysis
+    in property <[VolChip]> space-vols;
+    in property <string> space-root;
+    in property <bool> space-busy;
+    in property <string> space-progress;
+    in property <bool> space-ready;
+    in property <string> space-where;
+    in property <string> space-summary;
+    in property <string> space-note;
+    in property <bool> space-can-up;
+    in property <[SpaceRow]> space-rows;
+    in property <[SpaceFile]> space-files;
+
+    // tools: Windows 11 check and surface test
+    in property <bool> win11-loading;
+    in property <string> win11-title;
+    in property <string> win11-sub;
+    in property <int> win11-tone;
+    in property <[CheckRow]> win11-rows;
+    in property <[VolChip]> surface-disks;
+    in property <string> surface-disk;
+    in property <int> surface-state;          // 0 idle, 1 running, 2 done, 3 stopped, 4 failed
+    in property <float> surface-progress;
+    in property <string> surface-title;
+    in property <string> surface-detail;
+    in property <[CellRow]> surface-map;
+    in property <[string]> surface-bad;
+    // tools: lost partitions
+    in property <[VolChip]> recover-disks;
+    in property <string> recover-disk;
+    in property <bool> recover-deep;
+    in property <int> recover-state;          // as surface-state
+    in property <float> recover-progress;
+    in property <string> recover-title;
+    in property <string> recover-detail;
+    in property <[FoundRow]> recover-found;
+
+    // about and updates
+    in property <string> app-version;
+    in property <string> developer;
+    in property <string> instagram;
+    in property <int> up-phase;             // 0 idle, 1 checking, 2 available, 3 downloading, 4 installing, 5 installed, 6 failed, 7 up to date
+    in property <string> up-title;
+    in property <string> up-detail;
+    in property <float> up-progress;
+    in property <[string]> up-notes;
+    in property <bool> up-auto;
+    in property <[InfoLine]> about-lines;
+
+    // tray and review
+    in property <int> tray-mode;
+    in property <string> tray-text;
+    in property <string> tray-detail;
+    property <length> tray-inset: root.tray-mode == 0 ? 0px : 100px;
+    changed tray-inset => { Scrolling.inset = self.tray-inset; }
+    in property <[PlanItem]> plan;
+    in property <bool> plan-danger;
+    in-out property <bool> show-review;
+
+    // operation dialog
+    in-out property <int> dlg-mode;
+    in property <string> dlg-title;
+    in property <string> dlg-body;
+    in property <string> dlg-action;
+    in property <bool> dlg-danger;
+    in property <float> dlg-min;
+    in property <float> dlg-max;
+    in-out property <float> dlg-value;
+    in-out property <string> dlg-size-input;
+    in property <string> dlg-size-text;
+    in property <string> dlg-hint;
+    in property <[string]> dlg-fs-list;
+    in-out property <int> dlg-fs;
+    in-out property <string> dlg-label;
+    in property <[string]> dlg-letters;
+    in-out property <int> dlg-letter;
+    in-out property <bool> dlg-full;
+    in property <string> dlg-slider-label;
+    in property <[string]> dlg-choices;
+    in-out property <int> dlg-choice;
+    in property <string> dlg-choice-label;
+    in property <string> dlg-error;
+    in property <bool> dlg-ok;
+
+    callback select-page(string);
+    callback select(string);
+    callback action(string, string);
+    callback initialize(int);
+    callback disk-action(string, int);
+    callback space-pick(string);
+    callback space-scan();
+    callback space-cancel();
+    callback space-open(int);
+    callback space-up();
+    callback space-show-folder();
+    callback space-show-file(int);
+    callback recheck-win11();
+    callback surface-pick(string);
+    callback surface-start();
+    callback surface-stop();
+    callback recover-pick(string);
+    callback recover-mode(bool);
+    callback recover-start();
+    callback recover-stop();
+    callback recover-restore(int);
+    callback repair-boot();
+    callback refresh();
+    callback open-diskmgmt();
+    callback apply();
+    callback discard();
+    callback remove-op(int);
+    callback dismiss();
+    callback language-changed(bool);
+    callback theme-changed(bool);
+    callback refresh-health();
+    callback check-update();
+    callback update-now();
+    callback install-update();
+    callback cancel-update();
+    callback restart-app();
+    callback open-instagram();
+    callback auto-update-changed(bool);
+    callback dlg-changed();
+    callback dlg-size-typed(string);
+    callback dlg-confirm();
+    callback dlg-cancel();
+
+    // The saved light/dark choice, restored from Rust at start-up.
+    public function set-dark(dark: bool) {
+        Palette.color-scheme = dark ? ColorScheme.dark : ColorScheme.light;
+    }
+
+    HorizontalLayout {
+        // ---- content (end side = left in Arabic)
+        content := Rectangle {
+            horizontal-stretch: 1;
+            background: Theme.layer;
+            border-top-left-radius: L.en ? 8px : 0px;
+            border-top-right-radius: L.en ? 0px : 8px;
+            border-width: 1px;
+            border-color: Theme.card-stroke;
+
+            VerticalLayout {
+                // page header
+                HorizontalLayout {
+                    padding-left: Theme.pad;
+                    padding-right: Theme.pad;
+                    padding-top: 26px;
+                    padding-bottom: 8px;
+                    spacing: 8px;
+                    if root.page == "disks": VerticalLayout { alignment: center; Btn { kind: 2; text: L.en ? "Disk Management" : "إدارة الأقراص"; icon: "\u{E8A7}"; clicked => { root.open-diskmgmt(); } } }
+                    if root.page == "disks": VerticalLayout { layout-order: L.en ? -1 : 0; alignment: center; Btn { kind: 1; text: L.en ? "Refresh" : "تحديث"; icon: "\u{E72C}"; enabled: !root.busy && !root.loading; clicked => { root.refresh(); } } }
+                    if root.page == "health": VerticalLayout { layout-order: L.en ? -1 : 0; alignment: center; Btn { kind: 1; text: L.en ? "Read again" : "أعد القراءة"; icon: "\u{E72C}"; enabled: !root.health-loading; clicked => { root.refresh-health(); } } }
+                    if root.page == "tools": VerticalLayout { layout-order: L.en ? -1 : 0; alignment: center; Btn { kind: 1; text: L.en ? "Check again" : "أعد الفحص"; icon: "\u{E72C}"; enabled: !root.win11-loading; clicked => { root.recheck-win11(); } } }
+                    Rectangle { layout-order: L.en ? -2 : 0; horizontal-stretch: 1; }
+                    VerticalLayout { layout-order: L.en ? -3 : 0;
+                        spacing: 2px;
+                        Text {
+                            text: root.page == "disks" ? (L.en ? "Disks and partitions" : "الأقراص والأقسام")
+                                : root.page == "health" ? (L.en ? "Disk health" : "صحة الأقراص")
+                                : root.page == "space" ? (L.en ? "Space analysis" : "تحليل المساحة")
+                                : root.page == "tools" ? (L.en ? "Tools" : "الأدوات")
+                                : root.page == "history" ? (L.en ? "History" : "السجل")
+                                : (L.en ? "About" : "عن البرنامج");
+                            font-size: Theme.fs-title;
+                            font-weight: 600;
+                            color: Theme.ink;
+                            horizontal-alignment: Theme.start;
+                        }
+                        Text {
+                            text: root.page == "disks" ? (L.en ? "Choose a partition or free space on the map. Changes wait in the tray until you apply them." : "اختر قسمًا أو مساحة فارغة من الخريطة. تنتظر التغييرات في الدرج حتى تطبّقها.")
+                                : root.page == "health" ? (L.en ? "What Windows knows about each disk: status, temperature, wear and errors." : "ما يعرفه Windows عن كل قرص: الحالة والحرارة والاهتراء والأخطاء.")
+                                : root.page == "space" ? (L.en ? "Which folders and files take the room on a drive. Only names and sizes are read." : "أي المجلدات والملفات تأخذ المساحة في القرص. تُقرأ الأسماء والأحجام فقط.")
+                                : root.page == "tools" ? (L.en ? "Is this PC ready for Windows 11, and can every sector of a disk be read?" : "هل الجهاز جاهز لـ Windows 11؟ وهل تُقرأ كل قطاعات القرص؟")
+                                : root.page == "history" ? (L.en ? "Changes applied from this app, newest first." : "التغييرات التي طُبّقت من البرنامج، الأحدث أولًا.")
+                                : (L.en ? "Version, updates and the developer." : "الإصدار والتحديثات والمطوّر.");
+                            color: Theme.muted;
+                            horizontal-alignment: Theme.start;
+                        }
+                    }
+                }
+
+                // ---- disks
+                if root.page == "disks": ScrollView {
+                    vertical-stretch: 1;
+                    VerticalLayout {
+                        padding-left: Theme.pad;
+                        padding-right: Theme.pad;
+                        padding-top: 12px;
+                        padding-bottom: 40px + root.tray-inset;
+                        spacing: 12px;
+                        alignment: start;
+                        HorizontalLayout {
+                            spacing: 12px;
+                            for s in root.stats: StatTile { horizontal-stretch: 1; s: s; }
+                        }
+                        if root.loading && root.disks.length == 0: HorizontalLayout {
+                            alignment: center;
+                            padding: 40px;
+                            Spinner { width: 32px; height: 32px; indeterminate: true; }
+                        }
+                        for d in root.disks: DiskCard {
+                            d: d;
+                            selected: root.selected;
+                            busy: root.busy;
+                            select(k) => { root.selected = k; root.select(k); }
+                            action(a, k) => { root.action(a, k); }
+                            initialize(n) => { root.initialize(n); }
+                            disk-action(a, n) => { root.disk-action(a, n); }
+                        }
+                    }
+                }
+
+                // ---- health
+                if root.page == "health": ScrollView {
+                    vertical-stretch: 1;
+                    VerticalLayout {
+                        padding-left: Theme.pad;
+                        padding-right: Theme.pad;
+                        padding-top: 12px;
+                        padding-bottom: 40px + root.tray-inset;
+                        spacing: 10px;
+                        alignment: start;
+                        if root.health-note != "": Card {
+                            HorizontalLayout {
+                                padding: 14px;
+                                spacing: 12px;
+                                Text { horizontal-stretch: 1; text: root.health-note; color: Theme.muted; wrap: word-wrap; horizontal-alignment: Theme.start; vertical-alignment: center; }
+                                VerticalLayout { layout-order: L.en ? -1 : 0; alignment: center; GlyphTile { glyph: "\u{EA18}"; tone: Theme.staged; wash: Theme.staged-wash; } }
+                            }
+                        }
+                        if root.health-loading: HorizontalLayout {
+                            alignment: center;
+                            padding: 40px;
+                            Spinner { width: 32px; height: 32px; indeterminate: true; }
+                        }
+                        for h in root.health: HealthCard { h: h; }
+                    }
+                }
+
+                // ---- space analysis
+                if root.page == "space": ScrollView {
+                    vertical-stretch: 1;
+                    VerticalLayout {
+                        padding-left: Theme.pad;
+                        padding-right: Theme.pad;
+                        padding-top: 12px;
+                        padding-bottom: 40px + root.tray-inset;
+                        spacing: 10px;
+                        alignment: start;
+                        ChoiceRow { items: root.space-vols; selected: root.space-root; enabled: !root.space-busy; pick(k) => { root.space-pick(k); } }
+                        Card {
+                            HorizontalLayout {
+                                padding: 16px;
+                                spacing: 12px;
+                                VerticalLayout {
+                                    alignment: center;
+                                    if !root.space-busy: Btn { kind: 0; text: root.space-ready ? (L.en ? "Read again" : "أعد القراءة") : (L.en ? "Analyze" : "حلّل"); icon: "\u{E721}"; enabled: root.space-root != ""; clicked => { root.space-scan(); } }
+                                    if root.space-busy: Btn { kind: 1; text: L.en ? "Stop" : "إيقاف"; icon: "\u{E71A}"; clicked => { root.space-cancel(); } }
+                                }
+                                if root.space-busy: VerticalLayout { layout-order: L.en ? -1 : 0; alignment: center; Spinner { width: 20px; height: 20px; indeterminate: true; } }
+                                VerticalLayout { layout-order: L.en ? -2 : 0;
+                                    horizontal-stretch: 1;
+                                    alignment: center;
+                                    spacing: 2px;
+                                    Text {
+                                        text: root.space-busy ? (L.en ? "Reading the folders…" : "جارٍ قراءة المجلدات…")
+                                            : root.space-ready ? root.space-summary
+                                            : (L.en ? "Choose a drive, then Analyze." : "اختر قرصًا ثم اضغط «حلّل».");
+                                        color: Theme.ink;
+                                        font-weight: 600;
+                                        horizontal-alignment: Theme.start;
+                                    }
+                                    Text {
+                                        text: root.space-busy ? root.space-progress : (L.en ? "No administrator rights needed: folders you may not open are skipped and counted." : "لا يحتاج إذن المسؤول: المجلدات التي لا يُسمح بفتحها تُتخطى وتُعَد.");
+                                        color: Theme.muted;
+                                        font-size: Theme.fs-caption;
+                                        horizontal-alignment: Theme.start;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                                VerticalLayout { layout-order: L.en ? -3 : 0; alignment: center; GlyphTile { glyph: "\u{EB05}"; } }
+                            }
+                        }
+                        if root.space-ready && !root.space-busy: Card {
+                            VerticalLayout {
+                                padding: 12px;
+                                spacing: 4px;
+                                HorizontalLayout {
+                                    padding-left: 6px;
+                                    padding-right: 6px;
+                                    padding-bottom: 6px;
+                                    spacing: 8px;
+                                    VerticalLayout { alignment: center; Btn { kind: 2; text: L.en ? "Open in Explorer" : "افتح في المستكشف"; icon: "\u{E8A7}"; clicked => { root.space-show-folder(); } } }
+                                    if root.space-can-up: VerticalLayout { layout-order: L.en ? -1 : 0; alignment: center; Btn { kind: 1; text: L.en ? "Up" : "للأعلى"; icon: L.en ? "\u{E72B}" : "\u{E72A}"; clicked => { root.space-up(); } } }
+                                    Text { layout-order: L.en ? -2 : 0; horizontal-stretch: 1; text: root.space-where; color: Theme.ink; font-weight: 600; horizontal-alignment: Theme.start; vertical-alignment: center; overflow: elide; }
+                                }
+                                for r in root.space-rows: SpaceRowView { r: r; open => { root.space-open(r.index); } }
+                                if root.space-note != "": Text { text: root.space-note; color: Theme.faint; font-size: Theme.fs-caption; horizontal-alignment: Theme.start; wrap: word-wrap; }
+                            }
+                        }
+                        if root.space-ready && !root.space-busy && root.space-files.length > 0: SectionHeading { text: L.en ? "Largest files on the drive" : "أكبر الملفات في القرص"; }
+                        if root.space-ready && !root.space-busy && root.space-files.length > 0: Card {
+                            VerticalLayout {
+                                padding: 10px;
+                                spacing: 0px;
+                                for f in root.space-files: Rectangle {
+                                    height: 48px;
+                                    border-radius: 6px;
+                                    background: fta.has-hover ? Theme.subtle : transparent;
+                                    fta := TouchArea { mouse-cursor: pointer; clicked => { root.space-show-file(f.index); } }
+                                    HorizontalLayout {
+                                        padding-left: 10px;
+                                        padding-right: 10px;
+                                        spacing: 14px;
+                                        Text { width: 96px; text: f.size; color: Theme.ink; font-weight: 500; horizontal-alignment: Theme.end; vertical-alignment: center; }
+                                        VerticalLayout { layout-order: L.en ? -1 : 0;
+                                            horizontal-stretch: 1;
+                                            alignment: center;
+                                            spacing: 1px;
+                                            Text { text: f.name; color: Theme.ink; horizontal-alignment: Theme.start; overflow: elide; }
+                                            Text { text: f.folder; color: Theme.muted; font-size: Theme.fs-caption; horizontal-alignment: Theme.start; overflow: elide; }
+                                        }
+                                        VerticalLayout { layout-order: L.en ? -2 : 0; alignment: center; Icon { width: 20px; text: "\u{E8A5}"; color: Theme.faint; } }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // ---- tools
+                if root.page == "tools": ScrollView {
+                    vertical-stretch: 1;
+                    VerticalLayout {
+                        padding-left: Theme.pad;
+                        padding-right: Theme.pad;
+                        padding-top: 12px;
+                        padding-bottom: 40px + root.tray-inset;
+                        spacing: 10px;
+                        alignment: start;
+
+                        SectionHeading { text: L.en ? "Ready for Windows 11?" : "هل الجهاز جاهز لـ Windows 11؟"; }
+                        Card {
+                            VerticalLayout {
+                                padding: 18px;
+                                spacing: 10px;
+                                if root.win11-loading && root.win11-rows.length == 0: HorizontalLayout { alignment: center; Spinner { width: 28px; height: 28px; indeterminate: true; } }
+                                if root.win11-rows.length > 0: HorizontalLayout {
+                                    spacing: 14px;
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        alignment: center;
+                                        spacing: 2px;
+                                        Text { text: root.win11-title; color: Theme.ink; font-weight: 600; font-size: Theme.fs-card; horizontal-alignment: Theme.start; wrap: word-wrap; }
+                                        Text { text: root.win11-sub; color: Theme.muted; font-size: Theme.fs-caption; horizontal-alignment: Theme.start; }
+                                    }
+                                    VerticalLayout { layout-order: L.en ? -1 : 0;
+                                        alignment: center;
+                                        GlyphTile {
+                                            glyph: root.win11-tone == 1 ? "\u{E73E}" : root.win11-tone == 3 ? "\u{E711}" : "\u{E7BA}";
+                                            tone: root.win11-tone == 1 ? Theme.success : root.win11-tone == 3 ? Theme.danger : Theme.staged;
+                                            wash: root.win11-tone == 1 ? Theme.success-wash : root.win11-tone == 3 ? Theme.danger-wash : Theme.staged-wash;
+                                        }
+                                    }
+                                }
+                                if root.win11-rows.length > 0: Rectangle { height: 1px; background: Theme.card-stroke; }
+                                for c in root.win11-rows: CheckRowView { c: c; }
+                            }
+                        }
+
+                        SectionHeading { text: L.en ? "Surface test" : "فحص سطح القرص"; }
+                        ChoiceRow { items: root.surface-disks; selected: root.surface-disk; enabled: root.surface-state != 1; pick(k) => { root.surface-pick(k); } }
+                        Card {
+                            VerticalLayout {
+                                padding: 18px;
+                                spacing: 12px;
+                                HorizontalLayout {
+                                    spacing: 14px;
+                                    VerticalLayout {
+                                        alignment: center;
+                                        if root.surface-state != 1: Btn { kind: 0; text: root.surface-state == 0 ? (L.en ? "Start the test" : "ابدأ الفحص") : (L.en ? "Test again" : "أعد الفحص"); icon: "\u{E768}"; enabled: root.surface-disk != ""; clicked => { root.surface-start(); } }
+                                        if root.surface-state == 1: Btn { kind: 1; text: L.en ? "Stop" : "إيقاف"; icon: "\u{E71A}"; clicked => { root.surface-stop(); } }
+                                    }
+                                    VerticalLayout { layout-order: L.en ? -1 : 0;
+                                        horizontal-stretch: 1;
+                                        alignment: center;
+                                        spacing: 2px;
+                                        Text {
+                                            text: root.surface-state == 0 ? (L.en ? "Reads every sector of the disk and marks the ones that fail" : "يقرأ كل قطاع في القرص ويعلّم ما يتعذّر قراءته") : root.surface-title;
+                                            color: root.surface-state == 4 ? Theme.danger : Theme.ink;
+                                            font-weight: 600;
+                                            horizontal-alignment: Theme.start;
+                                            wrap: word-wrap;
+                                        }
+                                        Text {
+                                            text: root.surface-state == 0
+                                                ? (L.en ? "Read-only: nothing on the disk changes. Windows asks for administrator permission. A large hard disk takes hours; you can stop at any time."
+                                                        : "للقراءة فقط: لا يتغير شيء على القرص. يطلب Windows إذن المسؤول. يستغرق القرص الكبير ساعات، ويمكنك الإيقاف متى شئت.")
+                                                : root.surface-detail;
+                                            color: Theme.muted;
+                                            font-size: Theme.fs-caption;
+                                            horizontal-alignment: Theme.start;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                    VerticalLayout { layout-order: L.en ? -2 : 0;
+                                        alignment: center;
+                                        GlyphTile {
+                                            glyph: "\u{E9D9}";
+                                            tone: root.surface-state == 4 || root.surface-bad.length > 0 ? Theme.danger : root.surface-state == 2 ? Theme.success : Theme.accent;
+                                            wash: root.surface-state == 4 || root.surface-bad.length > 0 ? Theme.danger-wash : root.surface-state == 2 ? Theme.success-wash : Theme.accent-wash;
+                                        }
+                                    }
+                                }
+                                if root.surface-state != 0: Meter { value: root.surface-progress; warn: root.surface-bad.length > 0; }
+                                if root.surface-map.length > 0: VerticalLayout {
+                                    spacing: 3px;
+                                    for row in root.surface-map: HorizontalLayout {
+                                        spacing: 3px;
+                                        for c in row.cells: Rectangle {
+                                            height: 10px;
+                                            horizontal-stretch: 1;
+                                            border-radius: 2px;
+                                            background: c == 1 ? Theme.success.with-alpha(0.55) : c == 2 ? Theme.danger : c == 3 ? Theme.accent : Theme.track;
+                                        }
+                                    }
+                                }
+                                if root.surface-map.length > 0: HorizontalLayout {
+                                    spacing: 16px;
+                                    alignment: L.en ? start : end;
+                                    for k[i] in [
+                                        { t: L.en ? "Read" : "قُرئ", c: Theme.success.with-alpha(0.55) },
+                                        { t: L.en ? "Unreadable" : "تعذّرت قراءته", c: Theme.danger },
+                                        { t: L.en ? "Not read yet" : "لم يُقرأ بعد", c: Theme.track },
+                                    ]: HorizontalLayout {
+                                        layout-order: L.en ? i : 3 - i;
+                                        spacing: 6px;
+                                        Text { text: k.t; color: Theme.muted; font-size: 11.5px; vertical-alignment: center; }
+                                        VerticalLayout { layout-order: L.en ? -1 : 0; alignment: center; Rectangle { width: 10px; height: 10px; border-radius: 2px; background: k.c; } }
+                                    }
+                                }
+                                if root.surface-bad.length > 0: VerticalLayout {
+                                    spacing: 4px;
+                                    Text { text: L.en ? "Unreadable areas (position on the disk · size)" : "المناطق التي تعذّرت قراءتها (موضعها في القرص · حجمها)"; color: Theme.danger; font-weight: 500; horizontal-alignment: Theme.start; }
+                                    for b in root.surface-bad: Text { text: b; color: Theme.muted; font-size: Theme.fs-caption; horizontal-alignment: Theme.start; }
+                                    Text {
+                                        text: L.en ? "Copy important files off this disk soon: unreadable sectors are usually a sign the disk is failing."
+                                                   : "انسخ ملفاتك المهمة من هذا القرص قريبًا: القطاعات التي لا تُقرأ علامة غالبًا على أن القرص يضعف.";
+                                        color: Theme.ink;
+                                        font-size: Theme.fs-caption;
+                                        horizontal-alignment: Theme.start;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                            }
+                        }
+
+                        SectionHeading { text: L.en ? "Lost partitions" : "الأقسام المفقودة"; }
+                        ChoiceRow { items: root.recover-disks; selected: root.recover-disk; enabled: root.recover-state != 1; pick(k) => { root.recover-pick(k); } }
+                        Card {
+                            VerticalLayout {
+                                padding: 18px;
+                                spacing: 12px;
+                                HorizontalLayout {
+                                    spacing: 14px;
+                                    VerticalLayout {
+                                        alignment: center;
+                                        if root.recover-state != 1: Btn { kind: 0; text: L.en ? "Search" : "ابحث"; icon: "\u{E721}"; enabled: root.recover-disk != ""; clicked => { root.recover-start(); } }
+                                        if root.recover-state == 1: Btn { kind: 1; text: L.en ? "Stop" : "إيقاف"; icon: "\u{E71A}"; clicked => { root.recover-stop(); } }
+                                    }
+                                    VerticalLayout { layout-order: L.en ? -1 : 0;
+                                        horizontal-stretch: 1;
+                                        alignment: center;
+                                        spacing: 2px;
+                                        Text {
+                                            text: root.recover-state == 0 ? (L.en ? "Looks in the unallocated space for partitions that were deleted" : "يبحث في المساحة غير المخصصة عن أقسام حُذفت") : root.recover-title;
+                                            color: root.recover-state == 4 ? Theme.danger : Theme.ink;
+                                            font-weight: 600;
+                                            horizontal-alignment: Theme.start;
+                                            wrap: word-wrap;
+                                        }
+                                        Text {
+                                            text: root.recover-state == 0
+                                                ? (L.en ? "Read-only. A deleted partition's files stay on the disk until something is written over them, so search before creating anything in that space."
+                                                        : "للقراءة فقط. ملفات القسم المحذوف تبقى على القرص حتى يُكتب فوقها، فابحث قبل أن تُنشئ شيئًا في تلك المساحة.")
+                                                : root.recover-detail;
+                                            color: Theme.muted;
+                                            font-size: Theme.fs-caption;
+                                            horizontal-alignment: Theme.start;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                    VerticalLayout { layout-order: L.en ? -2 : 0;
+                                        alignment: center;
+                                        GlyphTile { glyph: "\u{E721}"; tone: root.recover-found.length > 0 ? Theme.success : Theme.accent; wash: root.recover-found.length > 0 ? Theme.success-wash : Theme.accent-wash; }
+                                    }
+                                }
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    alignment: L.en ? start : end;
+                                    Chip { text: L.en ? "Quick search" : "بحث سريع"; selected: !root.recover-deep; clicked => { if root.recover-state != 1 { root.recover-mode(false); } } }
+                                    Chip { layout-order: L.en ? 1 : -1; text: L.en ? "Deep search (every sector)" : "بحث عميق (كل القطاعات)"; selected: root.recover-deep; clicked => { if root.recover-state != 1 { root.recover-mode(true); } } }
+                                }
+                                if root.recover-state != 0: Meter { value: root.recover-progress; }
+                                for f in root.recover-found: HorizontalLayout {
+                                    spacing: 12px;
+                                    VerticalLayout { alignment: center; Btn { kind: 1; text: L.en ? "Bring back" : "استعادة"; icon: "\u{E777}"; enabled: root.recover-state != 1; clicked => { root.recover-restore(f.index); } } }
+                                    VerticalLayout { layout-order: L.en ? -1 : 0;
+                                        horizontal-stretch: 1;
+                                        alignment: center;
+                                        Text { text: f.title; color: Theme.ink; font-weight: 500; horizontal-alignment: Theme.start; }
+                                        Text { text: f.sub; color: Theme.muted; font-size: Theme.fs-caption; horizontal-alignment: Theme.start; wrap: word-wrap; }
+                                    }
+                                }
+                            }
+                        }
+
+                        SectionHeading { text: L.en ? "Windows won't start?" : "لا يبدأ Windows؟"; }
+                        Card {
+                            HorizontalLayout {
+                                padding: 18px;
+                                spacing: 14px;
+                                VerticalLayout { alignment: center; Btn { kind: 1; text: L.en ? "Repair boot files" : "إصلاح ملفات الإقلاع"; icon: "\u{E90F}"; clicked => { root.repair-boot(); } } }
+                                VerticalLayout { layout-order: L.en ? -1 : 0;
+                                    horizontal-stretch: 1;
+                                    alignment: center;
+                                    spacing: 2px;
+                                    Text { text: L.en ? "Rebuild the boot files and the boot menu" : "إعادة كتابة ملفات الإقلاع وقائمته"; color: Theme.ink; font-weight: 600; horizontal-alignment: Theme.start; wrap: word-wrap; }
+                                    Text {
+                                        text: L.en ? "Windows writes them again from the running Windows (bcdboot). Useful after a clone, a move, or when a second Windows or Linux took over the boot menu."
+                                                   : "يكتبها Windows من جديد من نسخته العاملة (bcdboot). مفيد بعد استنساخ أو نقل، أو حين يستولي Windows آخر أو Linux على قائمة الإقلاع.";
+                                        color: Theme.muted;
+                                        font-size: Theme.fs-caption;
+                                        horizontal-alignment: Theme.start;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                                VerticalLayout { layout-order: L.en ? -2 : 0; alignment: center; GlyphTile { glyph: "\u{E90F}"; } }
+                            }
+                        }
+                    }
+                }
+
+                // ---- history
+                if root.page == "history": ScrollView {
+                    vertical-stretch: 1;
+                    VerticalLayout {
+                        padding-left: Theme.pad;
+                        padding-right: Theme.pad;
+                        padding-top: 12px;
+                        padding-bottom: 40px + root.tray-inset;
+                        spacing: 8px;
+                        alignment: start;
+                        if root.history.length == 0: Text { text: L.en ? "Nothing has been applied yet." : "لم يُطبَّق شيء بعد."; color: Theme.muted; horizontal-alignment: Theme.start; }
+                        for h in root.history: Card {
+                            VerticalLayout {
+                                padding: 16px;
+                                spacing: 6px;
+                                HorizontalLayout {
+                                    Text { text: h.when; color: Theme.muted; font-size: Theme.fs-caption; vertical-alignment: center; }
+                                    Text { layout-order: L.en ? -1 : 0; horizontal-stretch: 1; text: h.title; color: Theme.ink; font-weight: 600; horizontal-alignment: Theme.start; }
+                                }
+                                for l in h.lines: HorizontalLayout {
+                                    spacing: 10px;
+                                    Text { horizontal-stretch: 1; text: l.text; color: l.tone == 3 ? Theme.danger : l.tone == 0 ? Theme.faint : Theme.muted; font-size: 13px; horizontal-alignment: Theme.start; wrap: word-wrap; }
+                                    VerticalLayout { layout-order: L.en ? -1 : 0;
+                                        alignment: center;
+                                        Icon { width: 14px; text: l.tone == 4 ? "\u{E73E}" : l.tone == 3 ? "\u{E711}" : "\u{E738}"; font-size: 11px; color: l.tone == 4 ? Theme.success : l.tone == 3 ? Theme.danger : Theme.faint; }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // ---- about and updates
+                if root.page == "about": ScrollView {
+                    vertical-stretch: 1;
+                    VerticalLayout {
+                        padding-left: Theme.pad;
+                        padding-right: Theme.pad;
+                        padding-top: 12px;
+                        padding-bottom: 40px + root.tray-inset;
+                        spacing: 8px;
+                        alignment: start;
+
+                        // the program, who makes it, and the one-press update
+                        Card {
+                            height: 140px;
+                            HorizontalLayout {
+                                padding-left: L.en ? 20px : 24px;
+                                padding-right: L.en ? 24px : 20px;
+                                spacing: 16px;
+                                VerticalLayout {
+                                    alignment: center;
+                                    spacing: 8px;
+                                    Btn {
+                                        kind: 0;
+                                        text: root.up-phase == 1 ? (L.en ? "Checking…" : "جارٍ التحقق…") : root.up-phase == 3 || root.up-phase == 4 ? (L.en ? "Updating…" : "جارٍ التحديث…") : root.up-phase == 5 ? (L.en ? "App updated" : "حُدّث البرنامج") : (L.en ? "Update the app" : "تحديث البرنامج");
+                                        icon: "\u{E896}";
+                                        enabled: root.up-phase == 0 || root.up-phase == 2 || root.up-phase == 6 || root.up-phase == 7;
+                                        clicked => { root.update-now(); }
+                                    }
+                                    Btn {
+                                        kind: 2;
+                                        text: "@" + root.instagram;
+                                        icon: "\u{E8A7}";
+                                        clicked => { root.open-instagram(); }
+                                    }
+                                }
+                                Rectangle { layout-order: L.en ? -1 : 0; horizontal-stretch: 1; }
+                                VerticalLayout { layout-order: L.en ? -2 : 0;
+                                    alignment: center;
+                                    spacing: 2px;
+                                    Text { text: L.en ? "Rust Partition Manager" : "مدير الأقسام"; font-size: 20px; font-weight: 600; color: Theme.ink; horizontal-alignment: Theme.start; }
+                                    Text { text: L.en ? "" : "Rust Partition Manager"; color: Theme.faint; font-size: Theme.fs-caption; horizontal-alignment: Theme.start; }
+                                    Text { text: root.app-version; color: Theme.muted; horizontal-alignment: Theme.start; }
+                                    Text { text: root.developer; color: Theme.ink; font-weight: 500; horizontal-alignment: Theme.start; }
+                                }
+                                VerticalLayout { layout-order: L.en ? -3 : 0;
+                                    alignment: center;
+                                    Image { width: 64px; height: 64px; source: @image-url("../assets/app-256.png"); }
+                                }
+                            }
+                        }
+
+                        SectionHeading { text: L.en ? "Updates" : "التحديثات"; }
+                        Card {
+                            VerticalLayout {
+                                padding: 18px;
+                                padding-left: 20px;
+                                spacing: 12px;
+                                HorizontalLayout {
+                                    spacing: 14px;
+                                    VerticalLayout {
+                                        alignment: center;
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            if root.up-phase == 0 || root.up-phase == 6 || root.up-phase == 7: Btn { kind: 1; text: L.en ? "Check now" : "تحقق الآن"; icon: "\u{E72C}"; clicked => { root.check-update(); } }
+                                            if root.up-phase == 1 || root.up-phase == 4: Text { layout-order: L.en ? -1 : 0; text: L.en ? "One moment…" : "لحظة…"; color: Theme.muted; vertical-alignment: center; }
+                                            if root.up-phase == 2: Btn { layout-order: L.en ? -2 : 0; kind: 0; text: L.en ? "Download and install" : "نزّل وثبّت"; icon: "\u{E896}"; clicked => { root.install-update(); } }
+                                            if root.up-phase == 3: Btn { layout-order: L.en ? -3 : 0; kind: 2; text: L.en ? "Cancel" : "إلغاء"; clicked => { root.cancel-update(); } }
+                                            if root.up-phase == 5: Btn { layout-order: L.en ? -4 : 0; kind: 0; text: L.en ? "Restart now" : "أعد التشغيل الآن"; icon: "\u{E777}"; clicked => { root.restart-app(); } }
+                                        }
+                                    }
+                                    VerticalLayout { layout-order: L.en ? -1 : 0;
+                                        horizontal-stretch: 1;
+                                        alignment: center;
+                                        spacing: 2px;
+                                        Text { text: root.up-title; color: Theme.ink; font-weight: 600; horizontal-alignment: Theme.start; wrap: word-wrap; }
+                                        Text { text: root.up-detail; color: Theme.muted; font-size: Theme.fs-caption; horizontal-alignment: Theme.start; wrap: word-wrap; }
+                                    }
+                                    VerticalLayout { layout-order: L.en ? -2 : 0;
+                                        alignment: center;
+                                        GlyphTile {
+                                            glyph: root.up-phase == 5 || root.up-phase == 7 ? "\u{E73E}" : root.up-phase == 6 ? "\u{E7BA}" : "\u{E895}";
+                                            tone: root.up-phase == 5 || root.up-phase == 7 ? Theme.success : root.up-phase == 6 ? Theme.staged : Theme.accent;
+                                            wash: root.up-phase == 5 || root.up-phase == 7 ? Theme.success-wash : root.up-phase == 6 ? Theme.staged-wash : Theme.accent-wash;
+                                        }
+                                    }
+                                }
+                                if root.up-phase == 3: Meter { value: root.up-progress; }
+                                if root.up-notes.length > 0 && root.up-phase >= 2 && root.up-phase <= 5: VerticalLayout {
+                                    spacing: 6px;
+                                    Text { text: L.en ? "What's new in this version" : "الجديد في هذا الإصدار"; color: Theme.ink; font-weight: 500; horizontal-alignment: Theme.start; }
+                                    for n in root.up-notes: HorizontalLayout {
+                                        spacing: 10px;
+                                        Text { horizontal-stretch: 1; text: n; color: Theme.muted; horizontal-alignment: Theme.start; wrap: word-wrap; }
+                                        VerticalLayout { layout-order: L.en ? -1 : 0;
+                                            padding-top: 8px;
+                                            alignment: start;
+                                            Rectangle { width: 5px; height: 5px; border-radius: 2.5px; background: Theme.accent; }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Card {
+                            min-height: 68px;
+                            HorizontalLayout {
+                                padding-left: 20px;
+                                padding-right: 20px;
+                                padding-top: 12px;
+                                padding-bottom: 12px;
+                                spacing: 16px;
+                                VerticalLayout {
+                                    alignment: center;
+                                    Toggle {
+                                        on: root.up-auto;
+                                        label: L.en ? "Check for updates automatically" : "تحقق من التحديثات تلقائيًا";
+                                        toggled => { root.auto-update-changed(!root.up-auto); }
+                                    }
+                                }
+                                VerticalLayout { layout-order: L.en ? -1 : 0;
+                                    horizontal-stretch: 1;
+                                    alignment: center;
+                                    spacing: 2px;
+                                    Text { text: L.en ? "Check for updates automatically" : "تحقق من التحديثات تلقائيًا"; color: Theme.ink; font-weight: 500; horizontal-alignment: Theme.start; }
+                                    Text {
+                                        text: L.en ? "Once a day, when you open the app. It only asks the developer's server for the latest version, sends nothing about your PC, and installs nothing until you click."
+                                                   : "مرة في اليوم عند فتح البرنامج. يسأل خادم المطوّر عن آخر إصدار فقط، ولا يرسل شيئًا عن جهازك، ولا يثبّت شيئًا دون أن تضغط.";
+                                        color: Theme.muted;
+                                        font-size: Theme.fs-caption;
+                                        horizontal-alignment: Theme.start;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                            }
+                        }
+
+                        SectionHeading { text: L.en ? "About this version" : "عن هذه النسخة"; }
+                        Card {
+                            VerticalLayout {
+                                padding: 18px;
+                                padding-left: 20px;
+                                spacing: 10px;
+                                for l in root.about-lines: HorizontalLayout {
+                                    spacing: 16px;
+                                    Text { horizontal-stretch: 1; text: l.value; color: Theme.ink; horizontal-alignment: Theme.start; wrap: word-wrap; }
+                                    Text { layout-order: L.en ? -1 : 0; width: 150px; text: l.label; color: Theme.muted; horizontal-alignment: Theme.start; }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if root.tray-mode != 0: Tray {
+                width: min(parent.width - 2 * Theme.pad, 760px);
+                x: (parent.width - self.width) / 2;
+                y: parent.height - self.height - 20px;
+                mode: root.tray-mode;
+                text: root.tray-text;
+                detail: root.tray-detail;
+                review => { root.show-review = true; }
+                discard => { root.discard(); }
+                dismiss => { root.dismiss(); }
+            }
+        }
+
+        // ---- rail (start side = right in Arabic)
+        VerticalLayout { layout-order: L.en ? -1 : 0;
+            width: 264px;
+            padding-left: 12px;
+            padding-right: 12px;
+            padding-top: 16px;
+            padding-bottom: 14px;
+            spacing: 2px;
+            HorizontalLayout {
+                padding-left: L.en ? 6px : 0px;
+                padding-right: L.en ? 0px : 6px;
+                padding-bottom: 18px;
+                spacing: 10px;
+                VerticalLayout { alignment: center; LangSwitch { clicked => { root.language-changed(!L.en); } } }
+                Rectangle { layout-order: L.en ? -1 : 0; horizontal-stretch: 1; }
+                VerticalLayout { layout-order: L.en ? -2 : 0;
+                    alignment: center;
+                    spacing: 0px;
+                    Text { text: L.en ? "Partition Manager" : "مدير الأقسام"; font-size: 14px; font-weight: 600; color: Theme.ink; horizontal-alignment: Theme.start; }
+                    Text { text: "Rust Edition"; font-size: 11px; color: Theme.faint; horizontal-alignment: Theme.start; }
+                }
+                Image { layout-order: L.en ? -3 : 0; width: 28px; height: 28px; source: @image-url("../assets/app-64.png"); }
+            }
+            NavRow {
+                label: L.en ? "Disks" : "الأقراص";
+                icon: "\u{EDA2}";
+                badge: root.pending;
+                selected: root.page == "disks";
+                select => { root.select-page("disks"); }
+            }
+            NavRow {
+                label: L.en ? "Disk health" : "صحة الأقراص";
+                icon: "\u{E95E}";
+                selected: root.page == "health";
+                select => { root.select-page("health"); }
+            }
+            NavRow {
+                label: L.en ? "Space analysis" : "تحليل المساحة";
+                icon: "\u{EB05}";
+                dot: root.space-busy;
+                selected: root.page == "space";
+                select => { root.select-page("space"); }
+            }
+            NavRow {
+                label: L.en ? "Tools" : "الأدوات";
+                icon: "\u{E90F}";
+                dot: root.surface-state == 1;
+                selected: root.page == "tools";
+                select => { root.select-page("tools"); }
+            }
+            Rectangle { vertical-stretch: 1; }
+            if !root.elevated: Rectangle {
+                height: rail-note.preferred-height + 20px;
+                border-radius: 6px;
+                background: Theme.subtle;
+                rail-note := HorizontalLayout {
+                    padding: 10px;
+                    spacing: 8px;
+                    Text { horizontal-stretch: 1; text: L.en ? "Reading needs no permission. Windows asks for administrator permission only when you apply changes." : "القراءة لا تحتاج إذنًا. يطلب Windows إذن المسؤول عند تطبيق التغييرات فقط."; font-size: 11.5px; color: Theme.muted; wrap: word-wrap; horizontal-alignment: Theme.start; }
+                    Icon { layout-order: L.en ? -1 : 0; text: "\u{EA18}"; font-size: 13px; color: Theme.muted; vertical-alignment: top; }
+                }
+            }
+            Rectangle {
+                height: 13px;
+                Rectangle { y: 6px; height: 1px; x: 12px; width: parent.width - 24px; background: Theme.control-stroke; }
+            }
+            NavRow {
+                label: L.en ? "History" : "السجل";
+                icon: "\u{E81C}";
+                selected: root.page == "history";
+                select => { root.select-page("history"); }
+            }
+            NavRow {
+                label: L.en ? "About" : "عن البرنامج";
+                icon: "\u{E946}";
+                dot: root.up-phase == 2 || root.up-phase == 5;
+                selected: root.page == "about";
+                select => { root.select-page("about"); }
+            }
+            NavRow {
+                label: Theme.dark ? (L.en ? "Light mode" : "المظهر الفاتح") : (L.en ? "Dark mode" : "المظهر الداكن");
+                icon: Theme.dark ? "\u{E706}" : "\u{E708}";
+                select => {
+                    Palette.color-scheme = Theme.dark ? ColorScheme.light : ColorScheme.dark;
+                    root.theme-changed(Theme.dark);
+                }
+            }
+        }
+    }
+
+    if root.show-review: ReviewDialog {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+        items: root.plan;
+        danger: root.plan-danger;
+        elevated: root.elevated;
+        apply => { root.show-review = false; root.apply(); }
+        remove(i) => { root.remove-op(i); }
+        close => { root.show-review = false; }
+    }
+
+    if root.dlg-mode != 0: OpDialog {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+        mode: root.dlg-mode;
+        title: root.dlg-title;
+        body: root.dlg-body;
+        action: root.dlg-action;
+        danger: root.dlg-danger;
+        min-mib: root.dlg-min;
+        max-mib: root.dlg-max;
+        value-mib <=> root.dlg-value;
+        size-input <=> root.dlg-size-input;
+        size-text: root.dlg-size-text;
+        hint: root.dlg-hint;
+        fs-list: root.dlg-fs-list;
+        fs <=> root.dlg-fs;
+        label <=> root.dlg-label;
+        letters: root.dlg-letters;
+        letter <=> root.dlg-letter;
+        full <=> root.dlg-full;
+        slider-label: root.dlg-slider-label;
+        choices: root.dlg-choices;
+        choice <=> root.dlg-choice;
+        choice-label: root.dlg-choice-label;
+        error: root.dlg-error;
+        ok: root.dlg-ok;
+        changed => { root.dlg-changed(); }
+        size-typed(t) => { root.dlg-size-typed(t); }
+        confirmed => { root.dlg-confirm(); }
+        close => { root.dlg-cancel(); }
+    }
+}

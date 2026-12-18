@@ -1,0 +1,402 @@
+//! Each operation as a PowerShell script for Windows' Storage module (the same engine Disk
+//! Management uses). The scripts take no input but what is written into them here: numbers,
+//! a drive letter from D–Z, a file-system name from a fixed list, and labels quoted as
+//! single-quoted literals (no expansion inside; a quote is doubled). Every script finds its
+//! partition by disk and offset and checks its size first, so a plan made against an older
+//! view of the disk stops instead of touching the wrong partition.
+
+use crate::model::{ALIGN, Fs, Style, align_down};
+use crate::ops::{Op, Target};
+
+/// A PowerShell single-quoted literal.
+pub fn quote(s: &str) -> String {
+    let clean: String = s.chars().filter(|c| !c.is_control()).collect();
+    format!("'{}'", clean.replace('\'', "''").replace(['\u{2018}', '\u{2019}', '\u{201A}', '\u{201B}'], "''"))
+}
+
+/// Shared start of every script: stop on the first error, report it on stderr in UTF-8.
+pub const PRELUDE: &str = r#"$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
+function Find-Part([int]$Disk, [uint64]$Offset, [uint64]$Size) {
+    $p = Get-Partition -DiskNumber $Disk | Where-Object { $_.Offset -eq $Offset }
+    if (-not $p) { throw "No partition starts at offset $Offset on disk $Disk." }
+    $diff = [math]::Abs([double]$p.Size - [double]$Size)
+    if ($diff -gt TOLERANCE) { throw "The partition at offset $Offset on disk $Disk is not the expected size." }
+    return $p
+}
+"#;
+
+fn find(at: &Target) -> String {
+    format!("$p = Find-Part -Disk {} -Offset {} -Size {}\n", at.disk, at.offset, at.size)
+}
+
+fn letter_arg(l: Option<char>) -> Option<char> {
+    l.filter(|c| crate::ops::LETTERS.contains(c))
+}
+
+/// The complete script for one operation.
+pub fn script(op: &Op) -> String {
+    let mut s = PRELUDE.replace("TOLERANCE", &ALIGN.to_string());
+    s.push_str("try {\n");
+    match op {
+        Op::Initialize { disk } => {
+            s.push_str(&format!(
+                "$d = Get-Disk -Number {disk}\nif ($d.PartitionStyle -ne 'RAW') {{ throw 'Disk {disk} already has a partition table.' }}\n\
+                 if ($d.IsOffline) {{ Set-Disk -Number {disk} -IsOffline $false }}\n\
+                 if ($d.IsReadOnly) {{ Set-Disk -Number {disk} -IsReadOnly $false }}\n\
+                 Initialize-Disk -Number {disk} -PartitionStyle GPT\n"
+            ));
+        }
+        Op::ConvertStyle { disk, style } => {
+            let style = if *style == Style::Mbr { "MBR" } else { "GPT" };
+            s.push_str(&format!(
+                "$d = Get-Disk -Number {disk}\nif ($d.PartitionStyle -eq 'RAW') {{ throw 'Disk {disk} has no partition table.' }}\n\
+                 $parts = @(Get-Partition -DiskNumber {disk} -ErrorAction SilentlyContinue)\n\
+                 foreach ($q in $parts) {{ if ($q.Type -ne 'Reserved') {{ throw 'Disk {disk} still holds partitions.' }} }}\n\
+                 foreach ($q in $parts) {{ Remove-Partition -DiskNumber {disk} -PartitionNumber $q.PartitionNumber -Confirm:$false }}\n\
+                 Set-Disk -Number {disk} -PartitionStyle {style}\n"
+            ));
+        }
+        Op::Create { disk, offset, size, fs, label, letter } => {
+            let letter = match letter_arg(*letter) {
+                Some(l) => format!(" -DriveLetter {l}"),
+                None => String::new(),
+            };
+            s.push_str(&format!(
+                "$p = New-Partition -DiskNumber {disk} -Offset {offset} -Size {size}{letter}\n\
+                 $p | Format-Volume -FileSystem {} -NewFileSystemLabel {} -Confirm:$false -Force | Out-Null\n",
+                fs.ps_name(),
+                quote(label)
+            ));
+        }
+        Op::Delete { at } => {
+            s.push_str(&find(at));
+            s.push_str("Remove-Partition -DiskNumber $p.DiskNumber -PartitionNumber $p.PartitionNumber -Confirm:$false\n");
+        }
+        Op::Format { at, fs, label, full } => {
+            s.push_str(&find(at));
+            let full = if *full { " -Full" } else { "" };
+            s.push_str(&format!("$p | Format-Volume -FileSystem {} -NewFileSystemLabel {}{full} -Confirm:$false -Force | Out-Null\n", fs.ps_name(), quote(label)));
+        }
+        Op::Resize { at, new_size } => {
+            s.push_str(&find(at));
+            s.push_str(&format!("Resize-Partition -DiskNumber $p.DiskNumber -PartitionNumber $p.PartitionNumber -Size {new_size}\n"));
+        }
+        Op::SetLetter { at, letter } => {
+            s.push_str(&find(at));
+            match letter_arg(*letter) {
+                Some(l) => s.push_str(&format!("Set-Partition -DiskNumber $p.DiskNumber -PartitionNumber $p.PartitionNumber -NewDriveLetter {l}\n")),
+                None => s.push_str(
+                    "if ($p.DriveLetter) { Remove-PartitionAccessPath -DiskNumber $p.DiskNumber -PartitionNumber $p.PartitionNumber -AccessPath \"$($p.DriveLetter):\\\" }\n",
+                ),
+            }
+        }
+        Op::SetLabel { at, label } => {
+            s.push_str(&find(at));
+            s.push_str(&format!("$p | Get-Volume | Set-Volume -NewFileSystemLabel {}\n", quote(label)));
+        }
+        Op::ConvertNtfs { at } => {
+            s.push_str(&find(at));
+            // convert.exe asks for the current label before it starts: clear it, convert, put it back.
+            s.push_str(
+                r#"if (-not $p.DriveLetter) { throw 'The partition needs a drive letter to be converted.' }
+$l = "$($p.DriveLetter)"
+$label = ($p | Get-Volume).FileSystemLabel
+if ($label) { Set-Volume -DriveLetter $l -NewFileSystemLabel '' }
+try {
+    $out = 'N' | & "$env:SystemRoot\System32\convert.exe" "$($l):" /FS:NTFS /X 2>&1 | Out-String
+    if ($LASTEXITCODE -ne 0) { throw ("convert.exe: " + ($out.Trim() -split "`n" | Select-Object -Last 1)) }
+} finally {
+    if ($label) { Set-Volume -DriveLetter $l -NewFileSystemLabel $label }
+}
+"#,
+            );
+        }
+        Op::Check { at } => {
+            s.push_str(&find(at));
+            // NTFS: an online scan first; errors are then fixed in place (a moment offline), or at the
+            // next restart for the volume Windows runs from. FAT32 and exFAT only check offline.
+            s.push_str(
+                r#"$v = $p | Get-Volume
+if (-not $v -or -not $v.FileSystem) { throw 'This partition has no file system to check.' }
+if ($v.FileSystem -eq 'NTFS') {
+    $r = "$($v | Repair-Volume -Scan)"
+    if ($r -eq 'NoErrorsFound') { Write-Output 'RESULT=clean' }
+    elseif ($p.DriveLetter -and "$($p.DriveLetter):" -eq $env:SystemDrive) {
+        & "$env:SystemRoot\System32\fsutil.exe" dirty set "$($p.DriveLetter):" | Out-Null
+        Write-Output 'RESULT=scheduled'
+    } else {
+        $f = "$($v | Repair-Volume -SpotFix)"
+        if ($f -eq 'NoErrorsFound') { Write-Output 'RESULT=fixed' } else { Write-Output "RESULT=fixed:$f" }
+    }
+} else {
+    $f = "$($v | Repair-Volume -OfflineScanAndFix)"
+    if ($f -eq 'NoErrorsFound') { Write-Output 'RESULT=clean' } else { Write-Output "RESULT=fixed:$f" }
+}
+"#,
+            );
+        }
+        Op::WipeFree { at } => {
+            s.push_str(&find(at));
+            s.push_str(
+                r#"if (-not $p.DriveLetter) { throw 'The partition needs a drive letter.' }
+& "$env:SystemRoot\System32\cipher.exe" "/w:$($p.DriveLetter):\" | Out-Null
+if ($LASTEXITCODE -ne 0) { throw "cipher.exe ended with code $LASTEXITCODE." }
+"#,
+            );
+        }
+        Op::SetHidden { at, hidden: true, .. } => {
+            s.push_str(&find(at));
+            s.push_str(
+                r#"foreach ($ap in @($p.AccessPaths)) {
+    if ($ap -match '^[A-Za-z]:\\$') { Remove-PartitionAccessPath -DiskNumber $p.DiskNumber -PartitionNumber $p.PartitionNumber -AccessPath $ap }
+}
+Set-Partition -DiskNumber $p.DiskNumber -PartitionNumber $p.PartitionNumber -IsHidden $true
+"#,
+            );
+        }
+        Op::SetHidden { at, hidden: false, letter } => {
+            s.push_str(&find(at));
+            s.push_str("Set-Partition -DiskNumber $p.DiskNumber -PartitionNumber $p.PartitionNumber -IsHidden $false\n");
+            if let Some(l) = letter_arg(*letter) {
+                s.push_str(&format!("Set-Partition -DiskNumber $p.DiskNumber -PartitionNumber $p.PartitionNumber -NewDriveLetter {l}\n"));
+            }
+        }
+        Op::Merge { keep, gone, folder } => {
+            // Copy first; delete only when every file arrived (robocopy: 8 and up means failures).
+            let new_size = align_down(gone.offset + gone.size - keep.offset);
+            s.push_str(&format!(
+                r#"$k = Find-Part -Disk {kd} -Offset {ko} -Size {ks}
+$g = Find-Part -Disk {gd} -Offset {go} -Size {gs}
+if (-not $k.DriveLetter) {{ throw 'The partition kept needs a drive letter.' }}
+$gv = $g | Get-Volume -ErrorAction SilentlyContinue
+if ($gv -and $gv.FileSystem) {{
+    if (-not $g.DriveLetter) {{ throw 'The partition merged needs a drive letter.' }}
+    $dest = Join-Path "$($k.DriveLetter):\" {folder}
+    New-Item -ItemType Directory -Path $dest -Force | Out-Null
+    & "$env:SystemRoot\System32\robocopy.exe" "$($g.DriveLetter):\" $dest /E /COPY:DAT /DCOPY:DAT /R:1 /W:1 /XJ /XD 'System Volume Information' '$RECYCLE.BIN' /NFL /NDL /NP /NJH /NJS | Out-Null
+    if ($LASTEXITCODE -ge 8) {{ throw "Some files could not be copied (robocopy code $LASTEXITCODE). Nothing was deleted." }}
+}}
+Remove-Partition -DiskNumber $g.DiskNumber -PartitionNumber $g.PartitionNumber -Confirm:$false
+Update-Disk -Number {kd}
+$k = Find-Part -Disk {kd} -Offset {ko} -Size {ks}
+$max = (Get-PartitionSupportedSize -DiskNumber $k.DiskNumber -PartitionNumber $k.PartitionNumber).SizeMax
+Resize-Partition -DiskNumber $k.DiskNumber -PartitionNumber $k.PartitionNumber -Size ([math]::Min([uint64]{new_size}, [uint64]$max))
+"#,
+                kd = keep.disk,
+                ko = keep.offset,
+                ks = keep.size,
+                gd = gone.disk,
+                go = gone.offset,
+                gs = gone.size,
+                folder = quote(folder.trim()),
+            ));
+        }
+        Op::RepairBoot => {
+            s.push_str(
+                r#"$out = & "$env:SystemRoot\System32\bcdboot.exe" "$env:SystemRoot" 2>&1 | Out-String
+if ($LASTEXITCODE -ne 0) { throw ("bcdboot: " + ($out.Trim() -split "`n" | Select-Object -Last 1)) }
+Write-Output 'RESULT=boot'
+"#,
+            );
+        }
+        // carried out by the raw-disk engine (rpm-win::raw), not by a script
+        Op::Move { .. } | Op::Copy { .. } | Op::CloneDisk { .. } | Op::Recover { .. } => {
+            s.push_str("throw 'This operation runs in the disk engine, not in PowerShell.'\n");
+        }
+    }
+    s.push_str("} catch {\n    [Console]::Error.WriteLine($_.Exception.Message)\n    exit 1\n}\n");
+    s
+}
+
+fn wrap(body: &str) -> String {
+    let mut s = PRELUDE.replace("TOLERANCE", &ALIGN.to_string());
+    s.push_str("try {\n");
+    s.push_str(body);
+    s.push_str("} catch {\n    [Console]::Error.WriteLine($_.Exception.Message)\n    exit 1\n}\n");
+    s
+}
+
+/// MBR to GPT for the disk Windows runs from, by Windows' own tool. It checks the disk first and
+/// changes nothing if it can't convert. The PC must then start in UEFI mode.
+pub fn mbr2gpt(disk: u32) -> String {
+    wrap(&format!(
+        r#"$exe = "$env:SystemRoot\System32\mbr2gpt.exe"
+if (-not (Test-Path $exe)) {{ throw 'mbr2gpt.exe is not part of this Windows.' }}
+foreach ($step in '/validate', '/convert') {{
+    $out = & $exe $step /disk:{disk} /allowFullOS 2>&1 | Out-String
+    if ($LASTEXITCODE -ne 0) {{ throw ("mbr2gpt: " + ($out.Trim() -split "`n" | Where-Object {{ $_.Trim() }} | Select-Object -Last 1)) }}
+}}
+Write-Output 'RESULT=firmware'
+"#
+    ))
+}
+
+/// A volume shadow copy (a frozen view of a volume in use), for copying it while Windows runs.
+/// Prints `RESULT=<id>|<device>`.
+pub fn shadow_create(volume_path: &str) -> String {
+    wrap(&format!(
+        r#"$r = Invoke-CimMethod -ClassName Win32_ShadowCopy -MethodName Create -Arguments @{{ Volume = {}; Context = 'ClientAccessible' }}
+if ($r.ReturnValue -ne 0) {{ throw "Windows could not take a snapshot of the volume (code $($r.ReturnValue))." }}
+$s = Get-CimInstance Win32_ShadowCopy -Filter "ID='$($r.ShadowID)'"
+Write-Output "RESULT=$($r.ShadowID)|$($s.DeviceObject)"
+"#,
+        quote(volume_path)
+    ))
+}
+
+/// Delete a shadow copy made by `shadow_create`. Only a GUID ever reaches the script.
+pub fn shadow_delete(id: &str) -> Option<String> {
+    let ok = id.len() <= 40 && id.chars().all(|c| c.is_ascii_hexdigit() || "{}-".contains(c));
+    ok.then(|| wrap(&format!("Get-CimInstance Win32_ShadowCopy -Filter \"ID='{id}'\" | Remove-CimInstance\n")))
+}
+
+/// After the disk engine wrote a table entry: let the Storage module see it, and give the
+/// partition at `offset` this letter (when it has none or another).
+pub fn settle(disk: u32, offset: u64, letter: Option<char>) -> String {
+    let mut body = format!("Update-Disk -Number {disk}\n");
+    if let Some(l) = letter_arg(letter) {
+        body.push_str(&format!(
+            r#"$p = Get-Partition -DiskNumber {disk} | Where-Object {{ $_.Offset -eq {offset} }}
+if (-not $p) {{ throw 'The new partition did not appear.' }}
+if ("$($p.DriveLetter)" -ne '{l}') {{
+    foreach ($ap in @($p.AccessPaths)) {{ if ($ap -match '^[A-Za-z]:\\$') {{ Remove-PartitionAccessPath -DiskNumber {disk} -PartitionNumber $p.PartitionNumber -AccessPath $ap }} }}
+    Set-Partition -DiskNumber {disk} -PartitionNumber $p.PartitionNumber -NewDriveLetter {l}
+}}
+"#
+        ));
+    }
+    wrap(&body)
+}
+
+/// Windows' recovery environment is registered by where its partition is: unregister it before
+/// that partition moves (Windows keeps a copy on C:), and register it again after.
+pub fn winre(enable: bool) -> String {
+    let arg = if enable { "/enable" } else { "/disable" };
+    wrap(&format!(
+        r#"$out = & "$env:SystemRoot\System32\reagentc.exe" {arg} 2>&1 | Out-String
+if ($LASTEXITCODE -ne 0) {{ throw ("reagentc: " + ($out.Trim() -split "`n" | Select-Object -Last 1)) }}
+"#
+    ))
+}
+
+/// Ask Windows how far a partition can shrink and grow (read-only).
+pub fn supported_size(at: &Target) -> String {
+    let mut s = PRELUDE.replace("TOLERANCE", &ALIGN.to_string());
+    s.push_str(&format!(
+        "try {{\n{}$r = Get-PartitionSupportedSize -DiskNumber $p.DiskNumber -PartitionNumber $p.PartitionNumber\n\
+         Write-Output (\"{{0}} {{1}}\" -f $r.SizeMin, $r.SizeMax)\n}} catch {{\n    [Console]::Error.WriteLine($_.Exception.Message)\n    exit 1\n}}\n",
+        find(at)
+    ));
+    s
+}
+
+/// Health and wear of every physical disk, as JSON (reliability counters need administrator rights;
+/// without them those fields are empty).
+pub const HEALTH: &str = r#"$ErrorActionPreference = 'SilentlyContinue'
+$ProgressPreference = 'SilentlyContinue'
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
+$out = @(Get-PhysicalDisk | ForEach-Object {
+    $r = $null
+    try { $r = $_ | Get-StorageReliabilityCounter -ErrorAction Stop } catch {}
+    [pscustomobject]@{
+        DeviceId = "$($_.DeviceId)"
+        FriendlyName = "$($_.FriendlyName)"
+        MediaType = "$($_.MediaType)"
+        BusType = "$($_.BusType)"
+        Health = "$($_.HealthStatus)"
+        Operational = "$($_.OperationalStatus)"
+        Size = [uint64]$_.Size
+        Firmware = "$($_.FirmwareVersion)"
+        Temperature = $r.Temperature
+        TemperatureMax = $r.TemperatureMax
+        Wear = $r.Wear
+        PowerOnHours = $r.PowerOnHours
+        ReadErrors = $r.ReadErrorsTotal
+        WriteErrors = $r.WriteErrorsTotal
+        StartStop = $r.StartStopCycleCount
+    }
+})
+ConvertTo-Json -InputObject $out -Depth 3 -Compress
+"#;
+
+/// File systems offered for a partition of this size, NTFS first.
+pub fn offered_fs(size: u64) -> Vec<Fs> {
+    [Fs::Ntfs, Fs::ExFat, Fs::Fat32].into_iter().filter(|f| size <= f.max_size()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{GIB, MIB};
+
+    #[test]
+    fn labels_cannot_escape_their_quotes() {
+        assert_eq!(quote("Data"), "'Data'");
+        assert_eq!(quote("Fahd's"), "'Fahd''s'");
+        assert_eq!(quote("a\u{2019}b"), "'a''b'");
+        assert_eq!(quote("x\n$(Remove-Item C:\\)"), "'x$(Remove-Item C:\\)'");
+        assert_eq!(quote("بيانات"), "'بيانات'");
+    }
+
+    #[test]
+    fn scripts_name_partitions_by_offset() {
+        let at = Target { disk: 2, offset: 16 * MIB, size: 10 * GIB };
+        let s = script(&Op::Delete { at });
+        assert!(s.contains("Find-Part -Disk 2 -Offset 16777216 -Size 10737418240"));
+        assert!(s.contains("Remove-Partition"));
+        assert!(s.contains(&format!("-gt {}", MIB)));
+        let s = script(&Op::Create { disk: 1, offset: MIB, size: GIB, fs: Fs::ExFat, label: "USB".into(), letter: Some('U') });
+        assert!(s.contains("New-Partition -DiskNumber 1 -Offset 1048576 -Size 1073741824 -DriveLetter U"));
+        assert!(s.contains("-FileSystem exFAT -NewFileSystemLabel 'USB'"));
+        // a letter outside D–Z is never written into a script
+        let s = script(&Op::Create { disk: 1, offset: MIB, size: GIB, fs: Fs::Ntfs, label: String::new(), letter: Some(';') });
+        assert!(!s.contains("-DriveLetter"));
+        let s = script(&Op::SetLetter { at, letter: None });
+        assert!(s.contains("Remove-PartitionAccessPath"));
+    }
+
+    #[test]
+    fn new_tools_have_their_scripts() {
+        let at = Target { disk: 3, offset: MIB, size: GIB };
+        assert!(script(&Op::Format { at, fs: Fs::Ntfs, label: String::new(), full: true }).contains("-Full"));
+        assert!(!script(&Op::Format { at, fs: Fs::Ntfs, label: String::new(), full: false }).contains("-Full"));
+        assert!(script(&Op::ConvertNtfs { at }).contains("convert.exe"));
+        assert!(script(&Op::Check { at }).contains("Repair-Volume -Scan"));
+        assert!(script(&Op::WipeFree { at }).contains("cipher.exe"));
+        assert!(script(&Op::SetHidden { at, hidden: true, letter: None }).contains("-IsHidden $true"));
+        let show = script(&Op::SetHidden { at, hidden: false, letter: Some('K') });
+        assert!(show.contains("-IsHidden $false") && show.contains("-NewDriveLetter K"));
+        let s = script(&Op::ConvertStyle { disk: 4, style: Style::Mbr });
+        assert!(s.contains("Set-Disk -Number 4 -PartitionStyle MBR"));
+    }
+
+    #[test]
+    fn phase_three_scripts() {
+        let keep = Target { disk: 1, offset: MIB, size: 10 * GIB };
+        let gone = Target { disk: 1, offset: MIB + 10 * GIB, size: 5 * GIB };
+        let s = script(&Op::Merge { keep, gone, folder: "E's files".into() });
+        assert!(s.contains("robocopy.exe") && s.contains("'E''s files'"));
+        // copy, then delete, then grow: in that order
+        let (c, d, r) = (s.find("robocopy").unwrap(), s.find("Remove-Partition").unwrap(), s.find("Resize-Partition").unwrap());
+        assert!(c < d && d < r);
+        assert!(s.contains(&format!("[uint64]{}", 15 * GIB)));
+        assert!(script(&Op::RepairBoot).contains("bcdboot.exe"));
+        assert!(mbr2gpt(0).contains("/validate") && mbr2gpt(0).contains("/disk:0"));
+        assert!(shadow_create(r"\\?\Volume{abc}\").contains("Win32_ShadowCopy"));
+        assert!(shadow_delete("{0A1B-2c}").is_some());
+        assert!(shadow_delete("x' | Remove-Item C:\\").is_none());
+        let s = settle(2, MIB, Some('K'));
+        assert!(s.contains("Update-Disk -Number 2") && s.contains("-NewDriveLetter K"));
+        assert!(!settle(2, MIB, Some('1')).contains("NewDriveLetter"));
+        assert!(winre(false).contains("/disable"));
+        assert!(script(&Op::CloneDisk { src: 0, dst: 1 }).contains("throw"));
+    }
+
+    #[test]
+    fn fat32_is_offered_only_when_it_fits() {
+        assert_eq!(offered_fs(8 * GIB), vec![Fs::Ntfs, Fs::ExFat, Fs::Fat32]);
+        assert_eq!(offered_fs(64 * GIB), vec![Fs::Ntfs, Fs::ExFat]);
+    }
+}
